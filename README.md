@@ -4,6 +4,10 @@
 
 RabbitEngine is an early, working prototype built around a simple idea: rendering and simulation should be connected by explicit, testable contracts rather than hidden behind a large monolithic game engine.
 
+![PBR material validation in RabbitEngine](docs/media/material-pipeline.png)
+
+*Actual neutral and rim-lit synthetic material fixtures, with roughness and world-normal readbacks. No generated marketing imagery.*
+
 ![Neutral CC0 character motion rendered by RabbitEngine](docs/media/character-motion.gif)
 
 *Actual headless GPU frames of the public neutral character, assembled as a short motion preview.* [Short silent MP4 showcase](docs/media/showcase.mp4).
@@ -31,6 +35,16 @@ Whether you are writing your first Rust contribution or have years of graphics a
 | **Editor and tools** | Native egui editor, orbit camera, parameter controls, simulation diagnostics, headless captures, CLI and local stdio JSON-RPC/MCP. |
 
 The included neutral CC0 character is a public test fixture, not a reconstruction of a real person. The goal is to make the techniques inspectable and measurable, rather than claim immediate film-quality results.
+
+### Rendering and simulation gallery
+
+![Public CC0 character studio portrait and render diagnostics](docs/media/studio-portrait.png)
+
+*Close LOD of the neutral public character, with calibrated HDR lighting, material and visibility diagnostics. This is an engineering fixture, not a photorealistic character asset.*
+
+![Public CC0 character simulation diagnostics](docs/media/simulation-diagnostics.png)
+
+*The same in-place gait pose in different camera and diagnostic channels, including measured mesh transfer and key-shadow visibility.*
 
 ![Synthetic elbow solver experiment](docs/media/solver-demo.gif)
 

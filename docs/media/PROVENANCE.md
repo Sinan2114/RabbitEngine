@@ -26,3 +26,22 @@ Dimensions: 1240 × 760; frames: 1; animation duration: 0 ms; SHA-256: `50f8ee67
 Silent H.264 concatenation of the public neutral gait sequence and synthetic static elbow comparison. 211 decoded frames; no additional footage, audio or private asset. Codec/container metadata only. The duration is a presentation sequence, not a realtime benchmark.
 
 Dimensions: 960 × 600; frames: 211; animation duration: 8792 ms; SHA-256: `50d1e4ae8a106ef998775ffeb6ab13c1824618fe93f1e1d6aea820be4d8dc189`.
+
+
+## studio-portrait.png
+
+Five actual GPU captures of the included CC0 MakeHuman-derived public technical-suit fixture (Close LOD, 150,080 triangles), with the original calibrated HDR studio. Fixed pose, neutral and side key views, world normals and shadow visibility; the portrait framing and exposure are noted on the plate. Compositing is limited to placement, cropping/rescaling and explanatory labels. The fixture provenance is documented in [assets/human/provenance.json](../../assets/human/provenance.json). No Humanoit or other private character asset used.
+
+Dimensions: 1760 × 1130; SHA-256: `1990f8e8b4b73771cc9741817df1ced7e5a74a608ddac1e1e4b47563bec35cd2`.
+
+## simulation-diagnostics.png
+
+Four actual GPU captures of the same public technical-suit fixture, Close LOD, at 0.708 s of fixed-step in-place procedural gait. Lit three-quarter and side views, shaded tissue-transfer palette (fixed 0–20 mm scale), and key-shadow visibility. The captured peak mesh transfer is 8.94 mm; not a medical or performance claim. Labels and layout only.
+
+Dimensions: 1760 × 1032; SHA-256: `31d9a76e03cc536f92d5f203ea6e815a804b3141775a3ba6adc822dbd293e196`.
+
+## material-pipeline.png
+
+Actual public `rabbit-lab material-capture` synthetic PBR swatches rendered with neutral and rim key lighting, roughness channel, and world normals. No character maps or external media. The plate combines original GPU readbacks with captions; no retouching or generated images.
+
+Dimensions: 1760 × 940; SHA-256: `d4dcd49a545fb0c0d982f06a2947d8e85f9d62bba4e7e8b5a9f6fd926029e22d`.
