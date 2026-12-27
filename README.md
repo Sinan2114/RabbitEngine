@@ -1,159 +1,73 @@
-# RabbitEngine
+# ![RabbitEngine](docs/media/rabbitengine-banner.png)
 
-**A Rust and wgpu research engine for real-time characters, soft-body mechanics, cloth and physically based rendering.**
+**Experimental real-time character engine in Rust + wgpu.**
 
-RabbitEngine is an early, working prototype built around a simple idea: rendering and simulation should be connected by explicit, testable contracts rather than hidden behind a large monolithic game engine.
+I'm building RabbitEngine to explore how far real-time character graphics and physics can go in a small, modular engine. The renderer and simulation run independently, so each can be studied, tested and improved on its own.
 
-![PBR material validation in RabbitEngine](docs/media/material-pipeline.png)
+[![CI](https://github.com/fasster1912/RabbitEngine/actions/workflows/ci.yml/badge.svg)](https://github.com/fasster1912/RabbitEngine/actions/workflows/ci.yml) · [MIT License](LICENSE) · [Issues](https://github.com/fasster1912/RabbitEngine/issues) · [Contributing](CONTRIBUTING.md) · [Roadmap](ROADMAP.md)
 
-*Actual neutral and rim-lit synthetic material fixtures, with roughness and world-normal readbacks. No generated marketing imagery.*
+**Pre-alpha.** The current build is a research prototype, not a production game engine. The public demo uses a neutral CC0 character and synthetic fixtures. A general character importer and model-independent garment and groom integration are still work in progress.
 
-![Neutral CC0 character motion rendered by RabbitEngine](docs/media/character-motion.gif)
+<p align="center">
+  <img src="docs/media/character-showcase.png" width="60%" alt="RabbitEngine studio portrait of a separately licensed character" />
+  <img src="docs/media/character-scene.png" width="32%" alt="The same dressed character standing on the engine floor" />
+</p>
 
-*Actual headless GPU frames of the public neutral character, assembled as a short motion preview.* [Short silent MP4 showcase](docs/media/showcase.mp4).
-
-## I could use your help
-
-I am developing RabbitEngine as a solo developer. Building a renderer, a character simulation system, physics tools and an editor alone is difficult. I would love to work with people interested in Rust, computer graphics, numerical simulation, GPU programming, tooling, or simply testing and improving the project.
-
-**Every part of RabbitEngine is open to improvement.** You are welcome to work on any crate, shader, solver, import pipeline, editor feature, benchmark, test, or piece of documentation, even if it is not on the roadmap. There is no need to wait for an assigned issue or ask permission to make a focused fix.
-
-Whether you are writing your first Rust contribution or have years of graphics and physics experience, there is room here for you. Small fixes, new methods, better algorithms, performance work, honest comparisons and ambitious architectural proposals are all welcome. If you can show that a change makes the engine better, I want to hear about it.
-
-- [Browse open issues](https://github.com/fasster1912/RabbitEngine/issues) for opportunities, or start with any problem you discover.
-- [Propose an improvement](https://github.com/fasster1912/RabbitEngine/issues/new/choose). For a larger redesign, discuss trade-offs and a validation plan before investing heavily.
-- [Open a pull request](https://github.com/fasster1912/RabbitEngine/pulls) with a reproducible fix, test, visual comparison or measurable improvement.
-
-## What is already working
-
-| Area | Current capabilities |
-| --- | --- |
-| **Rendering** | wgpu renderer, indexed surface deformation, a calibrated linear HDR studio, GGX reflection/diffuse integration, shadow filtering and material diagnostics. |
-| **Body mechanics** | Fixed-step reduced-order body dynamics, explicit SI units, pose sources, tissue/contact experiments and aggregate gait comparisons. |
-| **Cloth** | Asset-independent XPBD core with shell strain/shear, signed hinge bending, seams, moving contact and graded attachment constraints. |
-| **Hair and optics** | Guide-based fibre/groom algorithms and eye/skin material experiments; the fitted local-character integrations are not distributed. |
-| **Editor and tools** | Native egui editor, orbit camera, parameter controls, simulation diagnostics, headless captures, CLI and local stdio JSON-RPC/MCP. |
-
-The included neutral CC0 character is a public test fixture, not a reconstruction of a real person. The goal is to make the techniques inspectable and measurable, rather than claim immediate film-quality results.
-
-### Rendering and simulation gallery
-
-![Public CC0 character studio portrait and render diagnostics](docs/media/studio-portrait.png)
-
-*Close LOD of the neutral public character, with calibrated HDR lighting, material and visibility diagnostics. This is an engineering fixture, not a photorealistic character asset.*
-
-![Public CC0 character simulation diagnostics](docs/media/simulation-diagnostics.png)
-
-*The same in-place gait pose in different camera and diagnostic channels, including measured mesh transfer and key-shadow visibility.*
-
-![Synthetic elbow solver experiment](docs/media/solver-demo.gif)
-
-*Actual synthetic mechanics comparison: independently solved static elbow poses, 0 kg versus 3 kg, shown as a forward/reverse angle sweep. This is not a transient recording or a medical simulation.*
-
-### Project status
-
-**Pre-alpha / experimental.** RabbitEngine is not yet a production game engine, medical simulator, or complete character-creation suite. The goal is real-time, physically meaningful character graphics, but numerical models, contact handling, fibre coverage, asset import and rendering quality still need significant improvement.
-
-The repository deliberately excludes licensed private character exports and fitted local-model packets. The public demo opens with a neutral CC0 technical-suit character and includes synthetic mechanical fixtures. Certain model-specific garment, groom, probe and Portrait integrations exist in source but are not fully connected to the public asset; implementing an asset-neutral adapter is a useful contribution.
-
-## Architecture
-
-The engine is divided into small Rust crates. Physics and graphics stay independent; shared frame/topology contracts keep the integration explicit.
-
-```mermaid
-flowchart TD
-    Editor["rabbit-editor · native UI"] --> Lab["rabbit-lab · integration"]
-    CLI["CLI / headless / local MCP"] --> Lab
-    Lab --> Body["rabbit-body · mechanics"]
-    Lab --> Cloth["rabbit-cloth · XPBD"]
-    Lab --> Render["rabbit-render · wgpu"]
-    Body --> Contracts["rabbit-contracts · surface & frame"]
-    Render --> Contracts
-    Lab --> Contracts
-```
-
-| Crate | Responsibility |
-| --- | --- |
-| `rabbit-contracts` | Validated topology and dynamic surface-frame contracts. |
-| `rabbit-body` | Reduced-order muscles/tissues, body motion, gait comparisons and contact mechanics. |
-| `rabbit-cloth` | Independent particle/constraint-based fabric solver and test fixtures. |
-| `rabbit-render` | GPU material, light, shadow, skin and presentation pipelines. |
-| `rabbit-lab` | Headless capture, CLI/MCP, benchmarks and service integration. |
-| `rabbit-editor` | Interactive inspector, tools and parameter controls. |
-
-The hot path stays in-process. Model-space coordinates use metres, right-handed axes, +Y up, and CCW exterior triangles. Read [rendering](docs/rendering.md) and [cloth](docs/cloth.md) for technical scope and limitations.
+*Actual RabbitEngine look-development captures, using a separately licensed character made in Humanoit. The model and its source maps are not bundled; the public build below uses the CC0 fixture.*
 
 ## Get started
 
-### Requirements
-
-- Windows x64 (the current verified target).
-- A stable Rust/MSVC development toolchain. The tested Rust and Cargo version is **1.97.1**.
-- A compatible GPU/driver for interactive or headless GPU modes; numerical and shader-validation tests do not require a proprietary asset.
-
-From the checkout root:
+Windows x64, Rust/MSVC (tested with Rust 1.97.1), and a compatible GPU/driver. From the repository root:
 
 ```powershell
 cargo build --locked --release -p rabbit-editor -p rabbit-lab
 .\target\release\rabbit-editor.exe --asset cc0 --retarget
-.\target\release\rabbit-lab.exe --help
 ```
 
-![RabbitEngine native editor with the neutral CC0 test character](docs/media/engine-ui.png)
+The character and test fixtures are included; no proprietary model is required. Explore the headless tools with `cargo run --locked --release -p rabbit-lab -- --help`, or run `cargo test --workspace --locked --release` to verify the build.
 
-*Native RabbitEngine editor with its public neutral character and synchronized Lit/world-normal diagnostic comparison. No private character is bundled.*
+![RabbitEngine editor showing a neutral character and a synchronized diagnostic viewport](docs/media/engine-ui.png)
 
-See [capture provenance](docs/media/PROVENANCE.md).
+*The native editor, running the public neutral character.*
 
-### Run experiments
+## What's here
 
-```powershell
-# CPU-only elbow mechanics, 90-degree pose and a 1 kg load
-cargo run --locked --release -p rabbit-body -- hold 90 1 close
+- [`rabbit-render`](crates/rabbit-render): physically based wgpu renderer, calibrated HDR lighting, material and visibility diagnostics.
+- [`rabbit-body`](crates/rabbit-body): fixed-step, reduced-order body mechanics, motion and contact experiments.
+- [`rabbit-cloth`](crates/rabbit-cloth): independent XPBD fabric solver with stretch, shear, bend, seams and contact constraints.
+- [`rabbit-editor`](crates/rabbit-editor): native egui editor, camera, inspector and simulation controls.
+- [`rabbit-lab`](crates/rabbit-lab): headless captures, benchmarks, CLI and local stdio MCP/JSON-RPC.
+- [`rabbit-contracts`](crates/rabbit-contracts): shared validated surface topology and frame contracts.
 
-# A neutral full-body GPU capture
-cargo run --locked --release -p rabbit-lab -- full-capture --width 1280 --height 720 --detail far --motion stand --out artifacts/full.png
+![Public neutral character walking, rendered by RabbitEngine](docs/media/character-motion.gif)
 
-# Compare loaded/unloaded elbow poses using the same view
-cargo run --locked --release -p rabbit-lab -- compare --angle-deg 90 --load-kg 1 --out artifacts/arm
+*Headless GPU capture of the neutral character's motion.*
 
-# Headless benchmark
-cargo run --locked --release -p rabbit-lab -- bench --width 1280 --height 720 --frames 60 --detail close
-```
+## Contribute
 
-The optional local stdio MCP server runs through the compiled `rabbit-lab mcp` command. It exchanges JSON-RPC messages over standard streams and does not require a network service.
+I'm developing RabbitEngine on my own, and I would love some help. **Any part of the engine is open to improvement.** You don't need an assigned issue or to stick to the roadmap. Fix something that bothers you, try a better algorithm, add a regression test, improve rendering quality, or help make the editor easier to use. Larger redesigns are welcome as proposals.
 
-### Verify your build
+Start with the [open issues](https://github.com/fasster1912/RabbitEngine/issues), [open a new issue](https://github.com/fasster1912/RabbitEngine/issues/new/choose), or send a [pull request](https://github.com/fasster1912/RabbitEngine/pulls). See the [contribution guide](CONTRIBUTING.md) for tests, performance evidence and asset licensing. Both first-time and experienced contributors are welcome.
 
-```powershell
-cargo fmt --all -- --check
-cargo test --workspace --locked --release
-cargo clippy --workspace --locked --all-targets --release -- -D warnings
-python scripts/verify-studio-calibration.py
-```
+<details>
+<summary>More captures and experiments</summary>
 
-The source candidate passed **149 tests**, with no failures and three intentionally ignored tests requiring separately supplied local assets. A real neutral CC0 editor boot and Vulkan headless capture passed on an RTX 3060. These are functional checks, not a claim about sustained interactive frame rate. The included studio calibration maps the 18% matte reference card to scene-linear 0.18.
+![Calibrated material pipeline with roughness and normal diagnostics](docs/media/material-pipeline.png)
 
-If you report performance, please include hardware/driver, resolution, LOD, active solver and renderer settings, measured duration and p95/worst frame time. Distinguish headless synchronization from native window presentation.
+*Actual material-validation renders from the GPU pipeline.*
 
-## Open opportunities across the engine
+![Synthetic elbow solver experiment](docs/media/solver-demo.gif)
 
-| Area | High-value contributions |
-| --- | --- |
-| **Public character pipeline** | Asset-neutral mesh/rig importer, robust public garment and fibre fixtures, editor support for generic assets. |
-| **Physics** | Cloth collision and self-contact, better strain constraints, calibrated material parameters, reproducible stress tests. |
-| **Rendering** | Light transport and visibility, physically motivated material refinements, anti-aliasing, scalable fibre coverage. |
-| **Performance** | GPU/CPU profiling, data-oriented transfer, deterministic solver scheduling and honest benchmark results. |
-| **Tools** | Better error states, debug overlays, camera/viewport workflows, clean CI and portable builds. |
+*Independently solved static elbow poses, comparing 0 kg and 3 kg loads. The animation illustrates an angle sweep, not transient medical simulation.*
 
-These areas are examples, not boundaries. Improvements outside the list are equally welcome when they provide a clear benefit. See the [roadmap](ROADMAP.md), [contribution guide](CONTRIBUTING.md) and [community conduct](CODE_OF_CONDUCT.md) guidelines. Please use redistributable public or synthetic test assets in issues and pull requests, with provenance for any new third-party materials.
+[Studio portrait and render channels](docs/media/studio-portrait.png) · [Gait diagnostics](docs/media/simulation-diagnostics.png) · [Silent MP4 showcase](docs/media/showcase.mp4) · [Capture provenance](docs/media/PROVENANCE.md)
+
+</details>
+
+## Technical notes
+
+[Rendering](docs/rendering.md) · [Cloth](docs/cloth.md) · [Anatomical diagnostics](docs/anatomical-diagnostics.md) · [Elastic-band experiments](docs/elastic-band.md) · [Surface water](docs/surface-water.md) · [Roadmap](ROADMAP.md) · [Change log](CHANGELOG.md)
 
 ## License
 
-RabbitEngine's original source code and project documentation are licensed under the [MIT License](LICENSE).
-
-The included MakeHuman CC0 neutral graphics data, CC BY 4.0 aggregate gait datasets and third-party dependency material retain their respective licenses and attributions. See [Third-party notices](THIRD_PARTY_NOTICES.md) and the included provenance/fixture documentation. This repository does not grant redistribution rights for any private or proprietary character asset.
-
----
-
-If you are interested in working on RabbitEngine, I would be happy to hear from you. Open an issue, share a test or discuss an improvement. Let's build something we can actually understand, test and improve together.
+Original source and documentation are [MIT](LICENSE). The included CC0 graphics, CC BY 4.0 aggregate gait data and third-party material have separate licenses and attributions. See [Third-party notices](THIRD_PARTY_NOTICES.md) and [media provenance](docs/media/PROVENANCE.md). Private and proprietary character assets are not included.

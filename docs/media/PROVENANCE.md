@@ -1,6 +1,6 @@
 # Public media provenance
 
-These are actual captures of the public neutral CC0 character or synthetic simulation fixtures. They do not depict a private imported model, a real person, desktop/account screens or private file paths.
+Unless otherwise stated, these are actual captures of the public neutral CC0 character or synthetic simulation fixtures. The separately licensed character showcase and original banner artwork are explicitly identified below. No imported model files, source maps, reference photographs, desktop/account screens or private file paths are included.
 The motion GIFs are sequences of actual GPU-rendered headless stills, not recordings of live editor interaction. The optional silent MP4 combines the two sequences. The editor PNG is a native application screenshot.
 
 ## character-motion.gif
@@ -45,3 +45,20 @@ Dimensions: 1760 × 1032; SHA-256: `31d9a76e03cc536f92d5f203ea6e815a804b3141775a
 Actual public `rabbit-lab material-capture` synthetic PBR swatches rendered with neutral and rim key lighting, roughness channel, and world normals. No character maps or external media. The plate combines original GPU readbacks with captions; no retouching or generated images.
 
 Dimensions: 1760 × 940; SHA-256: `d4dcd49a545fb0c0d982f06a2947d8e85f9d62bba4e7e8b5a9f6fd926029e22d`.
+
+## rabbitengine-banner.png
+
+Original RabbitEngine project identity artwork generated with OpenAI ImageGen. This is branding, not a render from RabbitEngine and not evidence of renderer capabilities. Original provenance metadata retained.
+
+Dimensions: 2172 × 724; SHA-256: `a9886eb6b098406c51c1a12226b871ac4de49c25e57b93c29147d5c1f1538d8a`.
+
+## character-showcase.png and character-scene.png
+
+Actual RabbitEngine GPU captures of a separately licensed character authored with [Humanoit](https://github.com/azakhary/humanoit) using Epic character geometry, rig and studio materials, with locally authored procedural groom and clothing details. Both use Close LOD, studio lighting, neutral standing pose, clothing present and cloth dynamics disabled. Cropping only; no generated enhancement or retouch. These captures demonstrate a local look-development scene; the public executable examples use the included CC0 fixture instead.
+
+Only the two flat illustrative renders are shared. The character model, rig, source textures, fitted packets and all reference photos remain excluded. These images are not MIT-licensed source assets; no redistribution rights to the underlying model or third-party resources are granted. See [Humanoit licenses](https://github.com/azakhary/humanoit/blob/main/LICENSES.md), [Epic publisher agreement](https://www.unrealengine.com/eula/unrealengine) and [MetaHuman licensing](https://www.metahuman.com/license).
+
+Unreal® is a trademark or registered trademark of Epic Games, Inc. in the United States of America and elsewhere. Unreal® Engine, Copyright 1998 - 2026, Epic Games, Inc. All rights reserved. RabbitEngine renders these frames using its own Rust/wgpu renderer, not Unreal Engine at runtime.
+
+- `character-showcase.png`: 1300 × 1405; SHA-256: `b0031b79d5ac16adccbd2a65b86b979ad91a95f52a052f27ccce2a5f080ff1bc`.
+- `character-scene.png`: 900 × 1800; SHA-256: `b04bf4649f1c30422f3f37d834c7a00854298b4bd78cbe5f4c072f7e217fe21a`.
