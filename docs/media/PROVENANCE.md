@@ -56,9 +56,24 @@ Dimensions: 2172 × 724; SHA-256: `a9886eb6b098406c51c1a12226b871ac4de49c25e57b9
 
 Actual RabbitEngine GPU captures of a separately licensed character authored with [Humanoit](https://github.com/azakhary/humanoit) using Epic character geometry, rig and studio materials, with locally authored procedural groom and clothing details. Both use Close LOD, studio lighting, neutral standing pose, clothing present and cloth dynamics disabled. Cropping only; no generated enhancement or retouch. These captures demonstrate a local look-development scene; the public executable examples use the included CC0 fixture instead.
 
-Only the two flat illustrative renders are shared. The character model, rig, source textures, fitted packets and all reference photos remain excluded. These images are not MIT-licensed source assets; no redistribution rights to the underlying model or third-party resources are granted. See [Humanoit licenses](https://github.com/azakhary/humanoit/blob/main/LICENSES.md), [Epic publisher agreement](https://www.unrealengine.com/eula/unrealengine) and [MetaHuman licensing](https://www.metahuman.com/license).
+Only flat illustrative stills and animations are shared. The character model, rig, source textures, fitted packets and all reference photos remain excluded. These images are not MIT-licensed source assets; no redistribution rights to the underlying model or third-party resources are granted. See [Humanoit licenses](https://github.com/azakhary/humanoit/blob/main/LICENSES.md), [Epic publisher agreement](https://www.unrealengine.com/eula/unrealengine) and [MetaHuman licensing](https://www.metahuman.com/license).
 
 Unreal® is a trademark or registered trademark of Epic Games, Inc. in the United States of America and elsewhere. Unreal® Engine, Copyright 1998 - 2026, Epic Games, Inc. All rights reserved. RabbitEngine renders these frames using its own Rust/wgpu renderer, not Unreal Engine at runtime.
 
 - `character-showcase.png`: 1300 × 1405; SHA-256: `b0031b79d5ac16adccbd2a65b86b979ad91a95f52a052f27ccce2a5f080ff1bc`.
 - `character-scene.png`: 900 × 1800; SHA-256: `b04bf4649f1c30422f3f37d834c7a00854298b4bd78cbe5f4c072f7e217fe21a`.
+
+## body-dynamics.gif and softbody-demo.gif
+
+Actual synchronized headless GPU frames of the same separately licensed character disclosed above, fully clothed, with locally authored groom. RTX 3060 / Vulkan; 369,398 rendered triangles in the capture; 120 Hz fixed-step model sampled at 12 FPS. Lit and TissueTransfer views use the same pose/state, with measured visible surface displacement (mm) and reduced-order solver telemetry. Walking: visible limb transfer 1.66–8.33 mm, model quadriceps activation 1.95–100%, calves 1.54–26.97%; forces are simulated actuator values. Jump/landing: 0–12.91 mm visible limb transfer, modeled support 0–2122 N over the captured sequence. No claim of physiological EMG, volumetric muscle fibers, clinical validation, strain or pressure. Cloth dynamics disabled for these tissue-specific experiments. Captions and panel layout only; no generated visuals.
+
+- `body-dynamics.gif`: 840 × 757, 54 sampled frames, 4.500 s; SHA-256 `c3e4882dcefe9d3990919daf3cbf93bca4381776a0c338a19b1c7f882c6a7cf2`.
+- `softbody-demo.gif`: 840 × 757, 54 sampled frames, 4.500 s; SHA-256 `18c7431c4c0ce72118e49a6dca3d92048a53cd0e22b7e35ed380fb9722e8acf0`.
+
+## wetness-demo.gif
+
+Three synchronized actual GPU views of the same clothed local character: overall scene, Lit macro of cuff/hand, and WetField diagnostic. Fixed pose, keyframed normalized wetness supply 0→1→0, 60 frames sampled at 12 FPS, absorbency 0.85 and film roughness 0.115. Red encodes free film, green fabric uptake, blue bead height normalized to 1.4 mm. Procedural material field and animated optical response only; not a fluid simulation, actual absorption transport, or garment-to-skin water transfer. Captions and layout only. No external/generated media or retouching.
+
+Dimensions: 1124 × 640, 60 frames, 5.000 s; SHA-256 `965ea4735ccc991f0a85ee69c7cd9fa1ec2f380fae76b19d6c2d0725cb328499`.
+
+The three GIFs are illustrative flat media from the separately licensed local scene, subject to the same asset notices above; no model, maps, reference imagery or fitted source data are included.

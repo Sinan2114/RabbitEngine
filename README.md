@@ -26,10 +26,6 @@ cargo build --locked --release -p rabbit-editor -p rabbit-lab
 
 The character and test fixtures are included; no proprietary model is required. Explore the headless tools with `cargo run --locked --release -p rabbit-lab -- --help`, or run `cargo test --workspace --locked --release` to verify the build.
 
-![RabbitEngine editor showing a neutral character and a synchronized diagnostic viewport](docs/media/engine-ui.png)
-
-*The native editor, running the public neutral character.*
-
 ## What's here
 
 - [`rabbit-render`](crates/rabbit-render): physically based wgpu renderer, calibrated HDR lighting, material and visibility diagnostics.
@@ -39,9 +35,29 @@ The character and test fixtures are included; no proprietary model is required. 
 - [`rabbit-lab`](crates/rabbit-lab): headless captures, benchmarks, CLI and local stdio MCP/JSON-RPC.
 - [`rabbit-contracts`](crates/rabbit-contracts): shared validated surface topology and frame contracts.
 
-![Public neutral character walking, rendered by RabbitEngine](docs/media/character-motion.gif)
 
-*Headless GPU capture of the neutral character's motion.*
+
+## Character experiments
+
+Actual synchronized GPU captures on the separately licensed character shown above. The public CC0 fixture remains available for running the included examples.
+
+**Body mechanics and muscle activation**
+
+![Walking character with simulated muscle actuator activation, force and tissue transfer](docs/media/body-dynamics.gif)
+
+*Walking, with reduced-order muscle actuator activation and modeled force, driving limb tissue dynamics. The color map measures the visible mesh transfer in millimetres, not anatomical muscle fibers or EMG.*
+
+**Soft-body motion**
+
+![Character jumping and landing with synchronized tissue transfer visualization](docs/media/softbody-demo.gif)
+
+*Jump and landing: actual tissue transfer, motion and modeled support/contact. Experimental mechanics; not clinical validation.*
+
+**Surface water**
+
+![Procedural surface water showing sleeve and hand lit views and wetness field](docs/media/wetness-demo.gif)
+
+*Animated wetness supply on the sleeve and hand: material darkening, surface beads and the underlying GPU field. It is a procedural surface shader, not a fluid simulation or physical cloth-to-skin transfer.*
 
 ## Contribute
 
@@ -50,7 +66,15 @@ I'm developing RabbitEngine on my own, and I would love some help. **Any part of
 Start with the [open issues](https://github.com/fasster1912/RabbitEngine/issues), [open a new issue](https://github.com/fasster1912/RabbitEngine/issues/new/choose), or send a [pull request](https://github.com/fasster1912/RabbitEngine/pulls). See the [contribution guide](CONTRIBUTING.md) for tests, performance evidence and asset licensing. Both first-time and experienced contributors are welcome.
 
 <details>
-<summary>More captures and experiments</summary>
+<summary>Public CC0 examples and more experiments</summary>
+
+![RabbitEngine editor showing a neutral character and a synchronized diagnostic viewport](docs/media/engine-ui.png)
+
+*The native editor, running the public neutral character.*
+
+![Public neutral character walking, rendered by RabbitEngine](docs/media/character-motion.gif)
+
+*Headless GPU capture of the neutral character's motion.*
 
 ![Calibrated material pipeline with roughness and normal diagnostics](docs/media/material-pipeline.png)
 
