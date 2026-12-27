@@ -187,7 +187,10 @@ pub(crate) fn chart_units(
             ui.label(RichText::new(candidate_label).color(ENGINE).small());
         }
     });
-    small(ui,"Phase normalized 0–100%; not time in seconds. Band = inter-participant SD, not confidence interval.");
+    small(
+        ui,
+        "Phase normalized 0–100%; not time in seconds. Band = inter-participant SD, not confidence interval.",
+    );
 }
 #[cfg(test)]
 mod tests {
@@ -230,7 +233,7 @@ const SOURCE_DATA: &str = "https://doi.org/10.6084/m9.figshare.5722711";
 const SOURCE_PAPER: &str = "https://doi.org/10.7717/peerj.4640";
 const SOURCE_AGGREGATE: &str =
     "https://github.com/x-biosignal/PhysioGaitNorm/tree/d0515106eb093134aa9afce99a087d0b4b6af86a";
-const SOURCE_ATTRIBUTION:&str="Matsui Y., PhysioGaitNorm adult_reference v2.0.0, derived from Fukuchi CA, Fukuchi RK, Duarte M (2018), PeerJ 6:e4640.";
+const SOURCE_ATTRIBUTION: &str = "Matsui Y., PhysioGaitNorm adult_reference v2.0.0, derived from Fukuchi CA, Fukuchi RK, Duarte M (2018), PeerJ 6:e4640.";
 fn label(v: GaitVariable) -> String {
     v.name().replace('_', " ")
 }
@@ -492,23 +495,32 @@ impl Editor {
             self.scene.retarget = true;
             self.scene.p.motion = rabbit_body::BodyMotion::Walk;
             self.running = true;
-            self.carry = 0.;
+            self.restart_playback_clock();
             self.log(
                 false,
                 "Live procedural gait style applied; comparator phase is independent".into(),
             );
         }
-        small(ui,"Preview only affects selected model solver; chart is independent fixed-step trajectory, not live phase playback.");
+        small(
+            ui,
+            "Preview only affects selected model solver; chart is independent fixed-step trajectory, not live phase playback.",
+        );
         ui.separator();
         ui.label(RichText::new("WBDS development / calibration").strong());
         small(ui, GAIT_REFERENCE_VERSION);
-        small(ui,"24 young healthy adults, right leg, comfortable overground walking, nine angular channels × 101 phases.");
+        small(
+            ui,
+            "24 young healthy adults, right leg, comfortable overground walking, nine angular channels × 101 phases.",
+        );
         small(ui, SOURCE_ATTRIBUTION);
         ui.hyperlink_to("PeerJ study", SOURCE_PAPER);
         ui.hyperlink_to("Original data DOI", SOURCE_DATA);
         ui.hyperlink_to("Pinned aggregate source", SOURCE_AGGREGATE);
         ui.hyperlink_to("CC BY 4.0", "https://creativecommons.org/licenses/by/4.0/");
-        small(ui,"No participant-level records or GRF. Published SD is descriptive; no physical reference stride time and no clinical acceptance threshold.");
+        small(
+            ui,
+            "No participant-level records or GRF. Published SD is descriptive; no physical reference stride time and no clinical acceptance threshold.",
+        );
         egui::CollapsingHeader::new("Independent holdout source").show(ui, holdout::source);
     }
     pub(crate) fn measured_results(&mut self, ui: &mut egui::Ui) {
@@ -538,7 +550,10 @@ impl Editor {
             "Measured kinematics · 101 normalized phases · aggregate right leg",
         );
         let Some(report) = &self.measured.report else {
-            small(ui,"Select a profile and gait style, then run comparison from the inspector. No simulated reference values are substituted.");
+            small(
+                ui,
+                "Select a profile and gait style, then run comparison from the inspector. No simulated reference values are substituted.",
+            );
             return;
         };
         small(
@@ -650,12 +665,18 @@ impl Editor {
                 });
             small(ui, "Descriptive errors, no PASS/FAIL threshold.");
         } else {
-            small(ui,"No compatible anatomical frame in current model. No fabricated overlay, residual or score.");
+            small(
+                ui,
+                "No compatible anatomical frame in current model. No fabricated overlay, residual or score.",
+            );
         }
         small(ui, &r.note);
         ui.separator();
         ui.label(RichText::new("Kinetics unavailable").strong().color(ENGINE));
-        small(ui,"No measured GRF, forces, torques, contact events or tissue motion in this fixture. Cannot validate dynamics, contact, or tissue behavior.");
+        small(
+            ui,
+            "No measured GRF, forces, torques, contact events or tissue motion in this fixture. Cannot validate dynamics, contact, or tissue behavior.",
+        );
         egui::CollapsingHeader::new("All scored proxies + source integrity").show(ui, |ui| {
             for m in &report.comparison.metrics {
                 small(

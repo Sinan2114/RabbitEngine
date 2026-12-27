@@ -1254,6 +1254,98 @@ mod retarget_tests {
             assert!((at - bt).abs() < 0.000001);
         }
     }
+    /// Actual local clothed mesh lifecycle, deliberately separate from public CI.
+    #[test]
+    #[ignore = "requires authorized local LocalSample packet and offscreen GPU"]
+    fn actual_local_sample_cloth_reset_and_off_render_match() {
+        let mut scene = LocalLocalAsset::new_local_sample(320, 480, Detail::Far).unwrap();
+        scene.set_cloth_enabled(false).unwrap();
+        assert_eq!(scene.cloth_info()["steps"], 0);
+        assert_eq!(scene.cloth_info()["metrics_valid"], false);
+        scene.set_cloth_enabled(true).unwrap();
+        assert_eq!(scene.cloth_info()["steps"], 0);
+        assert_eq!(scene.cloth_info()["metrics_valid"], false);
+        scene.motion = BodyMotion::Walk;
+        for _ in 0..120 {
+            scene.tick().unwrap();
+        }
+        scene.update_pose().unwrap();
+        let live = scene.cloth_info();
+        assert_eq!(live["steps"], 120);
+        assert_eq!(live["metrics_valid"], true);
+        assert_eq!(live["fine_metrics_valid"], true);
+        assert_eq!(live["constraint_counts_valid"], true);
+        assert_eq!(live["metrics_time_s"], live["fine_metrics_time_s"]);
+        assert!(live["active_contacts"].as_u64().unwrap() > 0);
+        assert!(live["rms_edge_strain"].as_f64().unwrap() > 0.);
+        // A paused repeated visual update may not execute another solver step.
+        scene.update_pose().unwrap();
+        assert_eq!(scene.cloth_info()["steps"], live["steps"]);
+        assert_eq!(
+            scene.cloth_info()["active_contacts"],
+            live["active_contacts"]
+        );
+        eprintln!(
+            "actual live steps={} contacts={} rms={}",
+            live["steps"], live["active_contacts"], live["rms_edge_strain"]
+        );
+        scene.set_cloth_enabled(false).unwrap();
+        let off = scene.cloth_info();
+        eprintln!(
+            "actual OFF steps={} contacts={} rms={}",
+            off["steps"], off["active_contacts"], off["rms_edge_strain"]
+        );
+        assert_eq!(off["steps"], 0);
+        assert_eq!(off["active_contacts"], 0);
+        assert_eq!(off["rms_edge_strain"], 0.);
+        assert_eq!(off["metrics_valid"], false);
+        assert_eq!(off["fine_metrics_valid"], false);
+        assert_eq!(off["step_ms"], 0.);
+        assert_eq!(off["render_apply_ms"], 0.);
+        assert_eq!(off["episode_peak_strain"], 0.);
+        assert_eq!(off["edge_constraints"], live["edge_constraints"]);
+        assert_eq!(off["constraint_counts_valid"], true);
+        let cam = camera(0.35, 1., false);
+        scene.draw(cam, RenderOptions::default()).unwrap();
+        let off_pixels = scene.renderer.capture().unwrap().rgba;
+        let mut pure_off = LocalLocalAsset::new_local_sample(320, 480, Detail::Far).unwrap();
+        pure_off.set_cloth_enabled(false).unwrap();
+        pure_off.motion = BodyMotion::Walk;
+        for _ in 0..120 {
+            pure_off.tick().unwrap();
+        }
+        pure_off.update_pose().unwrap();
+        pure_off.draw(cam, RenderOptions::default()).unwrap();
+        assert_eq!(off_pixels, pure_off.renderer.capture().unwrap().rgba);
+        drop(pure_off);
+        // Re-enable while already retargeted and paused: targets and visual
+        // may initialize, but no old or fake completed step is published.
+        let previous_time = scene.rig.body_metrics().time_s;
+        scene.set_cloth_enabled(true).unwrap();
+        let pending = scene.cloth_info();
+        assert_eq!(pending["initialized"], true);
+        assert_eq!(pending["metrics_valid"], false);
+        assert_eq!(pending["fine_metrics_valid"], false);
+        assert_eq!(pending["steps"], 0);
+        assert_eq!(pending["render_apply_ms"], 0.);
+        assert_eq!(scene.rig.body_metrics().time_s, previous_time);
+        scene.set_cloth_enabled(false).unwrap();
+        scene.reset_source_pose();
+        assert_eq!(scene.cloth_info()["steps"], 0);
+        scene.set_cloth_enabled(true).unwrap();
+        assert_eq!(scene.cloth_info()["steps"], 0);
+        scene.tick().unwrap();
+        scene.update_pose().unwrap();
+        let fresh = scene.cloth_info();
+        assert_eq!(fresh["steps"], 1);
+        assert_eq!(fresh["metrics_valid"], true);
+        assert_eq!(fresh["fine_metrics_valid"], true);
+        assert!(fresh["episode_id"].as_u64().unwrap() > live["episode_id"].as_u64().unwrap());
+        eprintln!(
+            "actual new episode={} steps={} contacts={} off_pixels_exact=true",
+            fresh["episode_id"], fresh["steps"], fresh["active_contacts"]
+        );
+    }
 }
 fn pjson_cutoff(m: &Value, i: usize) -> Value {
     m["parts"][i]["alpha_cutoff"].clone()

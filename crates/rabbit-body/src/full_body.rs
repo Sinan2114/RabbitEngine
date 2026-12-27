@@ -450,6 +450,10 @@ impl BodyDynamics {
     pub fn network_metrics(&self) -> crate::NetworkMetrics {
         self.tissue.network_metrics()
     }
+    /// Projection diagnostics over all fixed substeps of the latest advance.
+    pub fn projection_metrics(&self) -> crate::ProjectionMetrics {
+        self.tissue.projection_metrics()
+    }
     pub fn apply_base_velocity_jump(&mut self, delta_v: [f64; 3]) -> Result<(), BodyError> {
         self.tissue
             .apply_base_velocity_jump(delta_v)
@@ -515,6 +519,7 @@ impl BodyDynamics {
         if !(dt_seconds > 0. && dt_seconds <= 0.25) {
             return Err(BodyError::TimeStep);
         }
+        self.tissue.begin_projection_window();
         if self.motion != motion {
             self.from = self.control;
             self.motion = motion;
@@ -904,6 +909,10 @@ impl BodyRig {
     }
     pub fn network_metrics(&self) -> crate::NetworkMetrics {
         self.inner.network_metrics()
+    }
+    /// Projection diagnostics over all fixed substeps of the latest advance.
+    pub fn projection_metrics(&self) -> crate::ProjectionMetrics {
+        self.inner.projection_metrics()
     }
     pub fn apply_base_velocity_jump(&mut self, dv: [f64; 3]) -> Result<(), BodyError> {
         self.inner.apply_base_velocity_jump(dv)?;

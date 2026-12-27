@@ -132,7 +132,7 @@ pub fn rig(p: &FullParams) -> RenderResult<BodyRig> {
 pub fn metrics(r: &BodyRig) -> Value {
     let m = r.body_metrics();
     json!({"anatomy_profile":{"id":r.anatomy().id,"schema_version":r.anatomy().schema_version,"height_m":r.anatomy().body.height_m,"mass_kg_assumed":r.anatomy().body.mass_kg,"segment_lengths_m":r.anatomy().segments.iter().map(|s|s.length_m).collect::<Vec<_>>()},"time_s":r.frame().time_s,"vertices":r.topology().vertex_count,"triangles":r.topology().indices.len()/3,"lod":r.topology().lod,
-       "equipment_mass_kg":m.equipment_mass_kg,"root_y_m":m.root_y_m,"floor_contact":m.floor_contact,"root_acceleration_m_s2":m.root_acceleration_m_s2,"external_acceleration_m_s2":m.external_acceleration_m_s2,"max_tissue_displacement_m":m.max_tissue_displacement_m,"tissue_energy_j":m.tissue_energy_j,"max_envelope_volume_error":m.max_envelope_volume_error,"envelope_volume_evaluated":m.envelope_volume_evaluated,"center_of_mass_m":m.center_of_mass_m,"center_of_mass_acceleration_m_s2":m.center_of_mass_acceleration_m_s2,"support_force_n":m.support_force_n,"contact_load_n":m.contact_load_n,"step_count":m.step_count,"tissues":m.tissues.iter().map(|t|json!({"displacement_m":t.displacement_m,"velocity_m_s":t.velocity_m_s,"limit_m":t.limit_m,"energy_j":t.energy_j})).collect::<Vec<_>>(),"joints_m":r.joints().as_slice()})
+       "equipment_mass_kg":m.equipment_mass_kg,"root_y_m":m.root_y_m,"floor_contact":m.floor_contact,"root_acceleration_m_s2":m.root_acceleration_m_s2,"external_acceleration_m_s2":m.external_acceleration_m_s2,"max_tissue_displacement_m":m.max_tissue_displacement_m,"tissue_energy_j":m.tissue_energy_j,"max_envelope_volume_error":m.max_envelope_volume_error,"envelope_volume_evaluated":m.envelope_volume_evaluated,"center_of_mass_m":m.center_of_mass_m,"center_of_mass_acceleration_m_s2":m.center_of_mass_acceleration_m_s2,"support_force_n":m.support_force_n,"contact_load_n":m.contact_load_n,"step_count":m.step_count,"walk_phase":m.walk_phase,"walk_frequency_hz":m.walk_frequency_hz,"tissues":m.tissues.iter().map(|t|json!({"displacement_m":t.displacement_m,"velocity_m_s":t.velocity_m_s,"limit_m":t.limit_m,"energy_j":t.energy_j})).collect::<Vec<_>>(),"joints_m":r.joints().as_slice()})
 }
 pub fn camera(yaw: f32, zoom: f32) -> Camera {
     let (s, c) = yaw.sin_cos();
@@ -208,7 +208,9 @@ impl FullLab {
         let renderer = OffscreenRenderer::new(p.width, p.height)?;
         let mut r = rig(&p)?;
         r.set_base_acceleration_m_s2(p.external_accel_m_s2)?;
-        r.advance(1. / 120., BodyMotion::Stand)?;
+        // BodyRig construction already produces a valid initial surface.
+        // Binding a visual is not a physics command: keep the exact same
+        // zero snapshot as FullSession until an explicit external tick.
         let vis = FullVisual::new(&r, &p)?;
         let mesh = renderer.bind_materials(vis.topology(), vis.palette())?;
         Ok(Self {
@@ -359,7 +361,8 @@ pub fn capture(p: FullParams, t: f64, yaw: f32, out: &Path) -> RenderResult<Valu
     }
     let mut l = FullLab::new(p.clone())?;
     // Round to the nearest 120Hz tick; no animation is advanced by the renderer.
-    for _ in 0..(t * 120.).round() as usize {
+    let fixed_steps = (t * 120.).round() as usize;
+    for _ in 0..fixed_steps {
         l.tick()?;
     }
     l.update_visual()?;
@@ -374,7 +377,7 @@ pub fn capture(p: FullParams, t: f64, yaw: f32, out: &Path) -> RenderResult<Valu
     }
     img.save_png(out)?;
     Ok(
-        json!({"mode":"full_body_capture","params":p.json(),"adapter":l.adapter(),"requested_time_s":t,"yaw_deg":yaw,"state":l.info(),"covered_pixels":coverage,"output":out}),
+        json!({"mode":"full_body_capture","params":p.json(),"adapter":l.adapter(),"requested_time_s":t,"sampled_time_s":l.rig.frame().time_s,"fixed_steps":fixed_steps,"yaw_deg":yaw,"state":l.info(),"covered_pixels":coverage,"output":out}),
     )
 }
 pub struct FullSession {
@@ -556,6 +559,74 @@ mod tests {
             assert_eq!(v.palette.len(), v.frame.positions.len());
             assert_ne!(before, v.frame.positions);
             assert!(v.topology.vertex_count > r.topology().vertex_count);
+        }
+    }
+    #[test]
+    fn cc0_initial_geometry_needs_no_physics_step() {
+        for detail in [Detail::Far, Detail::Close] {
+            for equipment in [
+                BodyEquipment::Baseline,
+                BodyEquipment::Cloth,
+                BodyEquipment::Armor,
+            ] {
+                let p = FullParams {
+                    detail,
+                    equipment,
+                    ..FullParams::default()
+                };
+                let r = rig(&p).unwrap();
+                let visual = FullVisual::new(&r, &p).unwrap();
+                assert_eq!(r.body_metrics().step_count, 0);
+                assert_eq!(r.frame().time_s, 0.);
+                visual.topology().validate_frame(visual.frame()).unwrap();
+                assert_eq!(visual.frame().time_s, 0.);
+                assert!(visual.topology().vertex_count > 0);
+            }
+        }
+    }
+
+    /// Actual CC0 constructor/render entry point. Run explicitly on a GPU host.
+    #[test]
+    #[ignore = "requires offscreen GPU adapter"]
+    fn cc0_full_lab_and_mcp_share_zero_clock() {
+        let p = FullParams {
+            width: 320,
+            height: 240,
+            detail: Detail::Far,
+            motion: BodyMotion::Walk,
+            ..FullParams::default()
+        };
+        let mut lab = FullLab::new(p.clone()).unwrap();
+        let mut session = FullSession::new().unwrap();
+        session.tool("engine_configure", &p.json()).unwrap();
+        let mut previous = 0;
+        for external_steps in [0_u32, 1, 72, 120] {
+            for _ in previous..external_steps {
+                lab.tick().unwrap();
+            }
+            if external_steps > previous {
+                session
+                    .tool("engine_step", &json!({"steps":external_steps-previous}))
+                    .unwrap();
+            }
+            lab.update_visual().unwrap();
+            let rendered = metrics(&lab.rig);
+            let live = session.tool("engine_state", &json!({})).unwrap()["live"].clone();
+            eprintln!(
+                "external={external_steps} CLI time={} steps={} MCP time={} steps={}",
+                rendered["time_s"], rendered["step_count"], live["time_s"], live["step_count"]
+            );
+            assert_eq!(rendered["step_count"], json!(u64::from(external_steps) * 2));
+            assert_eq!(rendered["time_s"], json!(f64::from(external_steps) / 120.));
+            // Entire physical public snapshot, not merely a corrected clock.
+            assert_eq!(rendered, live);
+            lab.vis.topology().validate_frame(lab.vis.frame()).unwrap();
+            if external_steps == 0 {
+                lab.draw(0.35, 1.).unwrap();
+                let pixels = lab.renderer.capture().unwrap().covered_pixels();
+                assert!(pixels > 0 && pixels < (p.width * p.height) as usize);
+            }
+            previous = external_steps;
         }
     }
 }

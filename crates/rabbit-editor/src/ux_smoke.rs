@@ -66,9 +66,14 @@ pub(crate) fn input(f: u32, ctx: &Context, i: &mut RawInput) {
     };
     match f {
         2 | 4 => pointer("play", true, i),
-        6 | 10 => pointer("asset selection", true, i),
+        6 => pointer("asset selection", true, i),
         8 => pointer("CC0 Human", true, i),
-        12 => pointer("Local LocalAsset-01", true, i),
+        9 | 11 => pointer("Body Editor", true, i),
+        10 => pointer("body:back", true, i),
+        12 => pointer("body:open-local_asset", true, i),
+        // Restore the original Character workspace before its existing search
+        // workflow; the new body-navigation check has already succeeded.
+        13 => pointer("Character", true, i),
         14 | 33 => key(
             Key::K,
             Modifiers {
@@ -94,7 +99,7 @@ pub(crate) fn input(f: u32, ctx: &Context, i: &mut RawInput) {
             });
         }
         24 => pointer("Hair", true, i),
-        26 => pointer("groom toggle", true, i),
+        // The public CC0 fixture has no fitted groom.
         29 => pointer("Camera", true, i),
         31 => pointer("far LOD", true, i),
         35 => i.events.push(Event::Text("contact pressure".into())),
@@ -115,8 +120,27 @@ impl Editor {
         match self.frames {
             3 => assert!(self.running, "Play button"),
             5 => assert!(!self.running, "Pause button"),
-            9 => assert_eq!(self.scene.asset, Asset::Cc0, "model dropdown"),
-            13 => assert_eq!(self.scene.asset, Asset::LegacyModel, "restore local model"),
+            9 | 11 => {
+                assert_eq!(
+                    self.scene.asset,
+                    Asset::Cc0,
+                    "opening Body Editor must not swap model"
+                );
+                assert_eq!(self.panels.inspector_tab, 4, "unsupported body page");
+            }
+            10 => {
+                assert_eq!(
+                    self.scene.asset,
+                    Asset::Cc0,
+                    "Back to Scene must keep model"
+                );
+                assert_eq!(self.panels.inspector_tab, 0, "Back to Scene");
+            }
+            13 => assert_eq!(
+                self.scene.asset,
+                Asset::Cc0,
+                "unavailable local model must not replace the public CC0 scene"
+            ),
             15 => assert!(self.panels.finder, "Ctrl+K"),
             19 => assert_eq!(
                 (self.panels.inspector_tab, self.panels.material_tab),
@@ -124,7 +148,10 @@ impl Editor {
                 "keyboard search: water"
             ),
             23 => assert!(self.render_options.wet.load > 0., "water slider"),
-            27 => assert!(self.scene.hair_enabled(), "groom checkbox"),
+            27 => assert!(
+                !self.scene.hair_enabled(),
+                "public asset must not expose a fitted groom"
+            ),
             32 => assert_eq!(self.scene.p.detail, rabbit_body::Detail::Far, "LOD picker"),
             38 => {
                 assert_eq!(self.panels.inspector_tab, 3, "search: pressure");
@@ -137,7 +164,9 @@ impl Editor {
             165 => assert!(seen(ctx, "hovered"), "actual tooltip must paint"),
             172 => {
                 assert!(seen(ctx, "pinned"), "click should pin guide");
-                println!("ui_workflows=pass play pause model-swap search wetness groom lod pressure tissue hover pin");
+                println!(
+                    "ui_workflows=pass play pause CC0-selection body-navigation disabled-local-selection search wetness no-fitted-groom lod pressure tissue hover pin"
+                );
             }
             _ => {}
         }
@@ -312,7 +341,9 @@ impl Editor {
             140 => {
                 assert!(self.compare_texture.is_some());
                 assert!(self.scene.floor_visible());
-                println!("camera_workflows=pass wheel orbit pan focus macro navigate esc finder compare floor");
+                println!(
+                    "camera_workflows=pass wheel orbit pan focus macro navigate esc finder compare floor"
+                );
             }
             148 => assert_eq!(self.scene.p.motion, rabbit_body::BodyMotion::Walk),
             154 => assert!(

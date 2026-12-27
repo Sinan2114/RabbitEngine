@@ -65,8 +65,8 @@ impl Editor {
         self.scene.p.external_accel_m_s2 = [0.; 3];
         self.scene.set_equipment(config.support)?;
         self.acceleration = [0.; 3];
-        self.carry = 0.;
         self.running = true;
+        self.restart_playback_clock();
         self.lab.config.detail = config.detail;
         self.lab.config.profile = config.profile.clone();
         self.lab.config.set_shape(self.scene.body_shape());
@@ -146,12 +146,11 @@ impl Editor {
                 )
                 .clicked()
             {
-                self.running = !self.running;
-                self.carry = 0.;
+                self.set_playback_running(!self.running);
             }
             if ui.add_enabled(active, egui::Button::new("Step")).clicked() {
-                self.running = false;
-                self.carry = 0.;
+                self.set_playback_running(false);
+                self.discard_clock_carry();
                 if let Err(e) = self.advance_tick() {
                     self.lab.error = Some(e.to_string());
                 }
@@ -217,8 +216,8 @@ impl Editor {
                 )
                 .clicked()
             {
-                self.running = false;
-                self.carry = 0.;
+                self.set_playback_running(false);
+                self.discard_clock_carry();
                 self.lab.reference = self
                     .lab
                     .trial
@@ -274,7 +273,10 @@ impl Editor {
         if let Some(error) = &self.lab.error {
             ui.label(RichText::new(error).color(RED));
         }
-        small(ui,"Numerical diagnostics only; not medical or anatomical validation. Cloth contact / morphs are not solved here.");
+        small(
+            ui,
+            "Numerical diagnostics only; not medical or anatomical validation. Cloth contact / morphs are not solved here.",
+        );
     }
     pub(crate) fn lab_results(&mut self, ui: &mut egui::Ui) {
         heading(ui, "Physics Lab results");
@@ -338,7 +340,16 @@ impl Editor {
                 );
                 if matches!(t.config.preset, Preset::Pressure | Preset::Indenter) {
                     let c = s.metrics.contact_loads[t.config.target as usize];
-                    small(ui,format!("Actual load {:.3} N / {:.1} Pa · indentation {:.3} mm · penetration {:.3} mm",c.force_n,c.pressure_pa,c.indentation_m*1000.,c.penetration_m*1000.));
+                    small(
+                        ui,
+                        format!(
+                            "Actual load {:.3} N / {:.1} Pa · indentation {:.3} mm · penetration {:.3} mm",
+                            c.force_n,
+                            c.pressure_pa,
+                            c.indentation_m * 1000.,
+                            c.penetration_m * 1000.
+                        ),
+                    );
                     small(
                         ui,
                         format!(
@@ -394,7 +405,10 @@ impl Editor {
                 }
                 graph(ui, t, &self.lab.plots, false, self.lab.reference);
                 graph(ui, t, &self.lab.plots, true, self.lab.reference);
-                small(ui,"Markers: input, release, actual landing/contact. Norms of solver vectors (not measured anatomy).");
+                small(
+                    ui,
+                    "Markers: input, release, actual landing/contact. Norms of solver vectors (not measured anatomy).",
+                );
                 let z = t.config.target;
                 let st = t.stats(z);
                 ui.separator();
@@ -450,7 +464,10 @@ impl Editor {
                             );
                         }
                     });
-                small(ui,"Settling: displacement ≤ max(0.1 mm, 2% peak) and speed ≤5 mm/s continuously for ≥0.25 s. Near limit: ≥99% of solver limit, not a counted clamp event.");
+                small(
+                    ui,
+                    "Settling: displacement ≤ max(0.1 mm, 2% peak) and speed ≤5 mm/s continuously for ≥0.25 s. Near limit: ≥99% of solver limit, not a counted clamp event.",
+                );
                 for e in t.events.iter().rev().take(6) {
                     small(ui, format!("{:.3} s · {}", e.t, e.label));
                 }
@@ -526,12 +543,20 @@ impl Editor {
                         c.frame_error_m
                     ),
                 );
-                check(ui,"Settling within window",c.baseline.settling_s.is_some()&&c.supported.settling_s.is_some(),"Both phases meet the declared displacement/velocity band for 0.25 s; not anatomical validation.");
+                check(
+                    ui,
+                    "Settling within window",
+                    c.baseline.settling_s.is_some() && c.supported.settling_s.is_some(),
+                    "Both phases meet the declared displacement/velocity band for 0.25 s; not anatomical validation.",
+                );
             } else if self.lab.worker.is_some() {
                 ui.spinner();
                 small(ui, "Independent comparison in progress…");
             } else {
-                small(ui,"Run Compare baseline vs supported + validate to get measurements and explicit numerical checks.");
+                small(
+                    ui,
+                    "Run Compare baseline vs supported + validate to get measurements and explicit numerical checks.",
+                );
             }
         }
     }
@@ -689,7 +714,10 @@ impl Editor {
                 ),
             );
         }
-        small(ui,"Different profiles can legitimately have different responses; no medical or measured person validation.");
+        small(
+            ui,
+            "Different profiles can legitimately have different responses; no medical or measured person validation.",
+        );
     }
     pub(crate) fn lab_smoke_tick(&mut self, ctx: &egui::Context) {
         if !self.physics_smoke {

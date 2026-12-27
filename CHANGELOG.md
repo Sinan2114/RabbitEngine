@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased — first community source snapshot
+## Unreleased — audit and correctness fixes
+
+- Make native screenshot and bounded frame reports reliable: successful exit requires the requested capture to be written; capture errors fail explicitly.
+- Keep unsupported body-shape navigation on the selected model, add transactional multilevel edit history, and make fixed-step clock/drop accounting observable.
+- Add bounded frame profiling and cache unchanged paused primary views while preserving live comparison; benchmark in actual workloads rather than claiming a universal speedup.
+- Expose per-substep tissue projection and energy correction diagnostics without changing the existing solver equations. Add deterministic tests and [projection semantics](crates/rabbit-body/docs/projection-diagnostics-s3a.md).
+- Correct orthographic view consistency and render diagnostics; validate independent public fixtures. Improve local cloth reset/disable lifecycle and instrumentation without distributing the fitted packets.
+- Public CC0 default, disabled local model adapters, and existing asset/data licensing are unchanged.
+
+## First community source snapshot
 
 - Modular Rust/wgpu engine: independent body mechanics, surface contracts, cloth, render, integration and editor crates.
 - Original calibrated HDR studio fixtures; explicit exposure and lighting diagnostics; key visibility and skin/fibre material experiments.

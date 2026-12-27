@@ -20,6 +20,41 @@ impl Asset {
     pub fn is_local_asset(self) -> bool {
         matches!(self, Self::LegacyModel | Self::LegacyModelNeutral)
     }
+    /// The geometry mapper is calibrated only for the two LocalAsset bindings.
+    /// Keep CLI smoke, scene commands and UI availability on one contract.
+    pub fn body_shape_support(self) -> Result<(), &'static str> {
+        match self {
+            Self::LegacyModel | Self::LegacyModelNeutral => Ok(()),
+            Self::LocalSample => {
+                Err("LocalSample shape edits need separately calibrated bind-space controls")
+            }
+            Self::Cc0 | Self::Anatomy => {
+                Err("Body shape presets require Local LocalAsset or its neutral derivative")
+            }
+        }
+    }
+
+    pub fn body_shape_files(self, root: &std::path::Path, detail: Detail) -> RenderResult<()> {
+        self.body_shape_support()?;
+        validate_local_asset(root)?;
+        if self == Self::LegacyModelNeutral {
+            let lod = if detail == Detail::Close {
+                "close"
+            } else {
+                "far"
+            };
+            if !root
+                .join(format!(
+                    "artifacts/disabled-local-asset-neutral/{lod}/manifest.json"
+                ))
+                .is_file()
+            {
+                return Err("LocalAsset-aligned derivative packets missing; prepare the neutral local model first".into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_local(self) -> bool {
         self.is_local_asset() || self == Self::LocalSample
     }
@@ -40,6 +75,7 @@ enum Model {
 }
 pub(crate) struct Scene {
     model: Model,
+    visual_revision: u64,
     pub p: FullParams,
     pub asset: Asset,
     pub retarget: bool,
@@ -79,22 +115,7 @@ impl Scene {
             }
             Asset::LegacyModel | Asset::LegacyModelNeutral => {
                 let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-                validate_local_asset(&root)?;
-                if asset == Asset::LegacyModelNeutral {
-                    let lod = if p.detail == Detail::Close {
-                        "close"
-                    } else {
-                        "far"
-                    };
-                    if !root
-                        .join(format!(
-                            "artifacts/disabled-local-asset-neutral/{lod}/manifest.json"
-                        ))
-                        .is_file()
-                    {
-                        return Err("LocalAsset-aligned derivative packets missing; run python scripts/prepare-local_asset-neutral.py".into());
-                    }
-                }
+                asset.body_shape_files(&root, p.detail)?;
                 let mut local = if asset == Asset::LegacyModelNeutral {
                     LocalLocalAsset::new_neutral(p.width, p.height, p.detail)?
                 } else {
@@ -118,6 +139,7 @@ impl Scene {
         let bound_profile_json = profile.to_json()?;
         let mut scene = Self {
             model,
+            visual_revision: 0,
             p,
             asset,
             retarget: !asset.is_local() || retarget,
@@ -133,6 +155,12 @@ impl Scene {
         }
         Ok(scene)
     }
+    pub(crate) fn visual_revision(&self) -> u64 {
+        self.visual_revision
+    }
+    fn dirty(&mut self) {
+        self.visual_revision = self.visual_revision.wrapping_add(1);
+    }
     pub fn validate_binding(&self) -> RenderResult<()> {
         let p = self.rig().anatomy();
         if p.id != self.bound_profile_id || p.to_json()? != self.bound_profile_json {
@@ -147,6 +175,8 @@ impl Scene {
         }
     }
     pub fn set_body_shape(&mut self, shape: local_asset_full::BodyShape) -> RenderResult<()> {
+        self.dirty();
+        self.asset.body_shape_support()?;
         match &mut self.model {
             Model::LocalAsset(x) => x.set_body_shape(shape),
             _ => Err(
@@ -155,6 +185,7 @@ impl Scene {
         }
     }
     pub fn source_pose(&mut self) {
+        self.dirty();
         if let Model::LocalAsset(x) = &mut self.model {
             if let Some(contact) = &mut self.model_contact {
                 contact.reset();
@@ -171,6 +202,7 @@ impl Scene {
         }
     }
     pub fn rig_mut(&mut self) -> &mut BodyRig {
+        self.dirty();
         match &mut self.model {
             Model::Cc0(x) => &mut x.rig,
             Model::LocalAsset(x) => &mut x.rig,
@@ -185,6 +217,7 @@ impl Scene {
         }
     }
     pub fn tick(&mut self) -> RenderResult<()> {
+        self.dirty();
         if !self.retarget {
             return Ok(());
         }
@@ -252,6 +285,7 @@ impl Scene {
         }
     }
     pub fn set_cloth_enabled(&mut self, enabled: bool) -> RenderResult<()> {
+        self.dirty();
         match &mut self.model {
             Model::LocalAsset(x) => x.set_cloth_enabled(enabled),
             _ if !enabled => Ok(()),
@@ -262,6 +296,7 @@ impl Scene {
         self.floor_visible
     }
     pub fn set_floor_visible(&mut self, visible: bool) -> RenderResult<()> {
+        self.dirty();
         if let Model::LocalAsset(x) = &mut self.model {
             x.set_floor_visible(visible)?;
             self.floor_visible = visible;
@@ -300,6 +335,7 @@ impl Scene {
         tool: rabbit_lab::model_contact::ContactTool,
     ) -> RenderResult<()> {
         use rabbit_lab::model_contact::{ContactTool, ModelContact};
+        self.dirty();
         if tool != ContactTool::None && self.asset != Asset::LegacyModel {
             return Err("Mounted contact is validated on original Local LocalAsset only".into());
         }
@@ -333,6 +369,7 @@ impl Scene {
         Ok(())
     }
     pub fn contact_pick(&mut self, cam: Camera, u: f32, v: f32) -> RenderResult<bool> {
+        self.dirty();
         if let (Model::LocalAsset(x), Some(contact)) = (&self.model, &mut self.model_contact) {
             contact.pick(x, cam, u, v)
         } else {
@@ -355,6 +392,7 @@ impl Scene {
         matches!(&self.model,Model::LocalAsset(x) if x.hair_dynamics_enabled())
     }
     pub fn set_hair_dynamics(&mut self, enabled: bool) -> RenderResult<()> {
+        self.dirty();
         match &mut self.model {
             Model::LocalAsset(x)
                 if matches!(self.asset, Asset::LegacyModel | Asset::LocalSample) || !enabled =>
@@ -375,6 +413,7 @@ impl Scene {
         }
     }
     pub fn set_hair(&mut self, enabled: bool) -> RenderResult<()> {
+        self.dirty();
         match &mut self.model {
             Model::LocalAsset(x) => x.set_procedural_hair(enabled),
             _ if !enabled => Ok(()),
@@ -382,6 +421,7 @@ impl Scene {
         }
     }
     pub fn set_equipment(&mut self, equipment: BodyEquipment) -> RenderResult<()> {
+        self.dirty();
         match &mut self.model {
             Model::Cc0(x) => x.set_equipment(equipment)?,
             Model::LocalAsset(x) => x.rig.set_equipment(equipment),
@@ -391,6 +431,7 @@ impl Scene {
         Ok(())
     }
     pub fn toggle_diagnostic(&mut self) -> RenderResult<()> {
+        self.dirty();
         match &mut self.model {
             Model::Cc0(x) => {
                 x.toggle_diagnostic()?;
@@ -497,6 +538,20 @@ mod tests {
             .to_string()
             .contains("GLB is missing"));
     }
+    #[test]
+    fn shape_support_matches_all_five_assets_without_gpu() {
+        for asset in [Asset::LegacyModel, Asset::LegacyModelNeutral] {
+            assert!(asset.body_shape_support().is_ok());
+        }
+        for asset in [Asset::LocalSample, Asset::Cc0, Asset::Anatomy] {
+            assert!(asset.body_shape_support().is_err());
+        }
+        assert!(Asset::LocalSample
+            .body_shape_support()
+            .unwrap_err()
+            .contains("calibrated"));
+    }
+
     #[test]
     fn asset_defaults_choose_budget_lod() {
         let p = Scene::params_for_asset(Asset::LegacyModel, FullParams::default());

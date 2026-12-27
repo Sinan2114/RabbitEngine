@@ -58,7 +58,7 @@ impl Editor {
             // local reduced-order field, integrated on the very same fixed tick.
             self.scene.p.motion = rabbit_body::BodyMotion::Stand;
             self.activate_retarget();
-            self.running = true;
+            self.set_playback_running(true);
             self.tool_message(
                 false,
                 "Tool ready. Pick exposed forearm or lower leg; placement alone adds no load."
@@ -197,6 +197,7 @@ impl Editor {
             .on_hover_text("Hiding the tool does not remove its mechanical load.");
         ui.separator();
         ui.strong("Contact setup");
+        let mut request_playback = false;
         let result = match c.tool {
             ContactTool::Band => {
                 ui.label("Along selected limb");
@@ -227,11 +228,11 @@ impl Editor {
                 ui.horizontal(|ui| {
                     if ui.button("Tighten").clicked() {
                         c.band.tightness = 0.25;
-                        self.running = true;
+                        request_playback = true;
                     }
                     if ui.button("Release").clicked() {
                         c.band.tightness = 0.;
-                        self.running = true;
+                        request_playback = true;
                     }
                     if ui.button("Reset field").clicked() {
                         c.reset();
@@ -302,7 +303,7 @@ impl Editor {
                     ] {
                         if ui.button(l).clicked() {
                             result = c.trigger(a);
-                            self.running = true;
+                            request_playback = true;
                         }
                     }
                     if ui.button("Reset field").clicked() {
@@ -313,6 +314,9 @@ impl Editor {
             }
             ContactTool::None => Ok(()),
         };
+        if request_playback {
+            self.set_playback_running(true);
+        }
         if let Err(e) = result {
             self.tool_ui.message = Some((true, e.to_string()));
         }

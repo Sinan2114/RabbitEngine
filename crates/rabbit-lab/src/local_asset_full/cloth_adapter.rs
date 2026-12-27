@@ -3,7 +3,7 @@
 //! surface samples, not a second render body. All distances are metres.
 use super::{number, skin_cached, tissue, vec3, Bone, CachedTransform, Part, Vertex};
 use glam::{Vec3, Vec3A};
-use rabbit_cloth::{Cloth, ContactPlane, Material, ShellOptions};
+use rabbit_cloth::{Cloth, ContactPlane, Material, Metrics, ShellOptions};
 use rabbit_render::RenderResult;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -24,6 +24,29 @@ struct PartMap {
     after_n: Vec<Vec3A>,
 }
 
+/// Immutable topology counts reported by the core after its first successful
+/// step. Do not retain dynamic solver values in the permanent description.
+#[derive(Clone, Copy, Default)]
+struct ConstraintCounts {
+    edge: usize,
+    area: usize,
+    bend: usize,
+    seams: usize,
+    pinned: usize,
+    soft_anchors: usize,
+}
+impl From<Metrics> for ConstraintCounts {
+    fn from(m: Metrics) -> Self {
+        Self {
+            edge: m.edge_constraints,
+            area: m.area_constraints,
+            bend: m.bend_constraints,
+            seams: m.seam_constraints,
+            pinned: m.pinned,
+            soft_anchors: m.soft_anchors,
+        }
+    }
+}
 pub(super) struct ClothAdapter {
     solver: Cloth,
     binding: Vec<Vertex>,
@@ -38,6 +61,15 @@ pub(super) struct ClothAdapter {
     version: String,
     fine_parallel: bool,
     initialized: bool,
+    // Observations are scoped to a completed step of this specific episode.
+    // The underlying core can still hold old metrics until its next reset.
+    last_step: Option<Metrics>,
+    constraint_counts: Option<ConstraintCounts>,
+    packet_pinned: usize,
+    packet_soft_anchors: usize,
+    packet_seam_links: usize,
+    episode_id: u64,
+    fine_metrics_valid: bool,
     last_time: f64,
     pub step_ms: f64,
     pub apply_ms: f64,
@@ -300,22 +332,35 @@ impl ClothAdapter {
         let rest = binding.iter().map(|b| b.p).collect();
         let triangles = indices::<3>(&v["triangles"], n, 100_000)?;
         let seams = indices::<2>(&v["seams"], n, 50_000)?;
-        let solver = if advanced {
+        let packet_pinned = pinned.iter().filter(|&&v| v).count();
+        let packet_seam_links = seams.len();
+        let (solver, packet_soft_anchors) = if advanced {
             let anchors = array(&v["anchor_weights"], n)?
                 .iter()
                 .map(number)
                 .collect::<RenderResult<Vec<_>>>()?;
-            Cloth::new_advanced(
-                rest,
-                triangles,
-                &seams,
-                &pinned,
-                &anchors,
-                Material::default(),
-                ShellOptions::default(),
-            )?
+            let soft_anchors = anchors
+                .iter()
+                .zip(&pinned)
+                .filter(|(weight, pin)| **weight > 0. && !**pin)
+                .count();
+            (
+                Cloth::new_advanced(
+                    rest,
+                    triangles,
+                    &seams,
+                    &pinned,
+                    &anchors,
+                    Material::default(),
+                    ShellOptions::default(),
+                )?,
+                soft_anchors,
+            )
         } else {
-            Cloth::new(rest, triangles, &seams, &pinned, Material::default())?
+            (
+                Cloth::new(rest, triangles, &seams, &pinned, Material::default())?,
+                0,
+            )
         };
         let mut maps = Vec::new();
         for m in v["maps"]
@@ -412,6 +457,13 @@ impl ClothAdapter {
                     .as_deref()
                     != Some("1"),
             initialized: false,
+            last_step: None,
+            constraint_counts: None,
+            packet_pinned,
+            packet_soft_anchors,
+            packet_seam_links,
+            episode_id: 0,
+            fine_metrics_valid: false,
             last_time: 0.,
             step_ms: 0.,
             apply_ms: 0.,
@@ -434,14 +486,21 @@ impl ClothAdapter {
         self.peak_proxy_pen_m = 0.;
         self.peak_fine_residual_m = 0.;
     }
-    pub fn invalidate(&mut self) {
-        self.clear_episode();
-        self.initialized = false;
-        self.step_ms = 0.;
+    fn clear_fine_metrics(&mut self) {
+        self.fine_metrics_valid = false;
         self.apply_ms = 0.;
         self.fine_before_m = 0.;
         self.fine_after_m = 0.;
         self.fine_max_offset_m = 0.;
+    }
+    pub fn invalidate(&mut self) {
+        self.clear_episode();
+        self.initialized = false;
+        self.last_step = None;
+        self.step_ms = 0.;
+        self.clear_fine_metrics();
+        // Keep only authoritative static topology counts, not a phase result.
+        // A new episode ID is assigned when its targets are actually initialized.
     }
     fn targets(
         &mut self,
@@ -472,8 +531,9 @@ impl ClothAdapter {
             }
         }
         if reset {
+            self.invalidate();
             self.solver.reset(&self.targets)?;
-            self.clear_episode();
+            self.episode_id = self.episode_id.saturating_add(1);
         }
         self.initialized = true;
         self.last_time = time;
@@ -486,14 +546,28 @@ impl ClothAdapter {
         time: f64,
     ) -> RenderResult<()> {
         let t = Instant::now();
-        self.targets(cached, soft, time)?;
-        let m = self.solver.step(
+        if let Err(e) = self.targets(cached, soft, time) {
+            self.invalidate();
+            return Err(e);
+        }
+        // A fine visual sample from the previous step no longer describes the
+        // new physics pose. Preserve only its cumulative episode peak.
+        self.clear_fine_metrics();
+        let m = match self.solver.step(
             1. / 120.,
             &self.targets,
             &self.planes,
             &[],
             Vec3::NEG_Y * 9.81,
-        )?;
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                self.invalidate();
+                return Err(e.into());
+            }
+        };
+        self.last_step = Some(m);
+        self.constraint_counts = Some(m.into());
         self.peak_strain = self.peak_strain.max(m.max_edge_strain);
         self.peak_tensile = self.peak_tensile.max(m.max_tensile_strain);
         self.peak_compression = self.peak_compression.max(m.max_compressive_strain);
@@ -510,6 +584,7 @@ impl ClothAdapter {
         time: f64,
     ) -> RenderResult<()> {
         let t = Instant::now();
+        self.clear_fine_metrics();
         if !self.initialized || (self.last_time - time).abs() > 1e-5 {
             self.initialized = false;
             self.targets(cached, soft, time)?;
@@ -568,25 +643,42 @@ impl ClothAdapter {
             }
             Ok(stats)
         })?;
-        self.fine_before_m = stats.before_m;
-        self.fine_after_m = stats.after_m;
-        self.fine_max_offset_m = stats.max_offset_m;
-        self.peak_fine_residual_m = self.peak_fine_residual_m.max(self.fine_after_m);
-        self.apply_ms = t.elapsed().as_secs_f64() * 1000.;
+        if self.last_step.is_some() {
+            self.fine_before_m = stats.before_m;
+            self.fine_after_m = stats.after_m;
+            self.fine_max_offset_m = stats.max_offset_m;
+            self.peak_fine_residual_m = self.peak_fine_residual_m.max(self.fine_after_m);
+            self.apply_ms = t.elapsed().as_secs_f64() * 1000.;
+            self.fine_metrics_valid = true;
+        }
         Ok(())
     }
     pub fn info(&self) -> Value {
-        let m = self.solver.metrics();
+        let m = self.last_step.unwrap_or_default();
+        let c = self.constraint_counts.unwrap_or_default();
+        let metrics_valid = self.initialized && self.last_step.is_some();
         let mut info = json!({"packet_version":self.version,"initialized":self.initialized,"particles":self.binding.len(),"triangles":self.solver.triangles().len(),"mapped_vertices":self.maps.iter().map(|m|m.link.len()).sum::<usize>(),
-            "steps":if self.initialized{m.steps}else{0},"step_ms":self.step_ms,"render_apply_ms":self.apply_ms,
-            "edge_constraints":m.edge_constraints,"area_constraints":m.area_constraints,"bend_constraints":m.bend_constraints,"seams":m.seam_constraints,"pinned":m.pinned,
+            "steps":m.steps,"step_ms":self.step_ms,"render_apply_ms":self.apply_ms,
+            "edge_constraints":c.edge,"area_constraints":c.area,"bend_constraints":c.bend,"seams":c.seams,"pinned":self.constraint_counts.map_or(self.packet_pinned,|c|c.pinned),
             "active_contacts":m.active_contacts,"self_pairs":m.self_pairs,
-            "rms_edge_strain":m.rms_edge_strain,"max_edge_strain":m.max_edge_strain,"max_tensile_strain":m.max_tensile_strain,"max_compressive_strain":m.max_compressive_strain,"soft_anchors":m.soft_anchors,"edge_strain_above_20_pct":m.edge_strain_above_20_pct,
+            "rms_edge_strain":m.rms_edge_strain,"max_edge_strain":m.max_edge_strain,"max_tensile_strain":m.max_tensile_strain,"max_compressive_strain":m.max_compressive_strain,"soft_anchors":self.constraint_counts.map_or(self.packet_soft_anchors,|c|c.soft_anchors),"edge_strain_above_20_pct":m.edge_strain_above_20_pct,
             "max_proxy_penetration_m":m.max_penetration_m,"max_pinned_penetration_m":m.max_pinned_penetration_m,
             "max_proxy_displacement_m":m.max_travel_m,"rms_proxy_displacement_m":m.rms_travel_m,
             "fine_penetration_before_m":self.fine_before_m,"fine_penetration_after_m":self.fine_after_m,"visible_cloth_displacement_max_m":self.fine_max_offset_m,
             "collision_model":if self.version=="v2"{"local moving tangent planes sampled from original body skin; limited sliding, no triangle CCD"}else{"closest source triangle barycentric moving tangent contacts; limited sliding, no triangle CCD"},
             "material":{"density_kg_m2":self.solver.material().density_kg_m2,"thickness_m":self.solver.material().thickness_m,"stretch_compliance":self.solver.material().stretch_compliance,"bend_compliance":self.solver.material().bend_compliance,"friction":self.solver.material().friction,"iterations":self.solver.material().iterations}});
+        // Preserve existing numeric fields for JSON clients; pending zeros
+        // are not measurements. These additive flags distinguish both time
+        // samples and core-derived topology counts from packet metadata.
+        info["metrics_valid"] = json!(metrics_valid);
+        info["metrics_time_s"] = json!(metrics_valid.then_some(self.last_time));
+        info["fine_metrics_valid"] = json!(self.fine_metrics_valid);
+        info["fine_metrics_time_s"] = json!(self.fine_metrics_valid.then_some(self.last_time));
+        info["constraint_counts_valid"] = json!(self.constraint_counts.is_some());
+        info["packet_pinned"] = json!(self.packet_pinned);
+        info["packet_soft_anchors"] = json!(self.packet_soft_anchors);
+        info["packet_seam_links"] = json!(self.packet_seam_links);
+        info["episode_id"] = json!(self.episode_id);
         info["fine_parallel"] = json!(self.version != "v2" && self.fine_parallel);
         info["episode_peak_strain"] = json!(self.peak_strain);
         info["episode_peak_tensile"] = json!(self.peak_tensile);
@@ -595,5 +687,177 @@ impl ClothAdapter {
         info["episode_peak_proxy_penetration_m"] = json!(self.peak_proxy_pen_m);
         info["episode_peak_fine_residual_m"] = json!(self.peak_fine_residual_m);
         info
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Mat3A;
+
+    // CPU-only, actual independent cloth, not a fabricated metrics snapshot.
+    fn synthetic_adapter() -> ClothAdapter {
+        let rest = vec![
+            Vec3::new(0., 0.1, 0.),
+            Vec3::new(0.03, 0.1, 0.),
+            Vec3::new(0., 0.1, 0.03),
+            Vec3::new(0.03, 0.1, 0.03),
+        ];
+        let binding = rest
+            .iter()
+            .map(|&p| Vertex::new(p, Vec3::Y, [0; 4], [1., 0., 0., 0.], [0.; 11]))
+            .collect();
+        let contact_binding = rest
+            .iter()
+            .map(|&p| {
+                Vertex::new(
+                    p - Vec3::Y * 0.003,
+                    Vec3::Y,
+                    [0; 4],
+                    [1., 0., 0., 0.],
+                    [0.; 11],
+                )
+            })
+            .collect();
+        let solver = Cloth::new(
+            rest,
+            vec![[0, 1, 2], [1, 3, 2]],
+            &[],
+            &[false; 4],
+            Material::default(),
+        )
+        .unwrap();
+        ClothAdapter {
+            solver,
+            binding,
+            contact_binding,
+            fine_binding: vec![],
+            enabled_contact: vec![true; 4],
+            maps: vec![],
+            targets: vec![Vec3::ZERO; 4],
+            planes: vec![None; 4],
+            fine_planes: vec![],
+            offsets: vec![Vec3A::ZERO; 4],
+            version: "v2".to_owned(),
+            fine_parallel: false,
+            initialized: false,
+            last_step: None,
+            constraint_counts: None,
+            packet_pinned: 0,
+            packet_soft_anchors: 0,
+            packet_seam_links: 0,
+            episode_id: 0,
+            fine_metrics_valid: false,
+            last_time: 0.,
+            step_ms: 0.,
+            apply_ms: 0.,
+            fine_before_m: 0.,
+            fine_after_m: 0.,
+            fine_max_offset_m: 0.,
+            peak_strain: 0.,
+            peak_tensile: 0.,
+            peak_compression: 0.,
+            peak_over20: 0,
+            peak_proxy_pen_m: 0.,
+            peak_fine_residual_m: 0.,
+        }
+    }
+
+    fn assert_pending(info: &Value) {
+        assert_eq!(info["metrics_valid"], false);
+        assert_eq!(info["fine_metrics_valid"], false);
+        assert!(info["metrics_time_s"].is_null());
+        assert!(info["fine_metrics_time_s"].is_null());
+        for key in [
+            "steps",
+            "active_contacts",
+            "self_pairs",
+            "rms_edge_strain",
+            "max_edge_strain",
+            "max_tensile_strain",
+            "max_compressive_strain",
+            "edge_strain_above_20_pct",
+            "max_proxy_penetration_m",
+            "max_pinned_penetration_m",
+            "max_proxy_displacement_m",
+            "rms_proxy_displacement_m",
+            "fine_penetration_before_m",
+            "fine_penetration_after_m",
+            "visible_cloth_displacement_max_m",
+            "step_ms",
+            "render_apply_ms",
+            "episode_peak_strain",
+            "episode_peak_tensile",
+            "episode_peak_compression",
+            "episode_peak_edges_over20",
+            "episode_peak_proxy_penetration_m",
+            "episode_peak_fine_residual_m",
+        ] {
+            assert_eq!(info[key].as_f64(), Some(0.), "{key} must be pending zero");
+        }
+    }
+    #[test]
+    fn invalidated_cloth_does_not_report_previous_step() {
+        let mut cloth = synthetic_adapter();
+        let initial = cloth.info();
+        assert_pending(&initial);
+        assert_eq!(initial["constraint_counts_valid"], false);
+        assert_eq!(initial["particles"], 4);
+        let cached = [CachedTransform {
+            position: Mat3A::IDENTITY,
+            offset: Vec3A::ZERO,
+            normal: Mat3A::IDENTITY,
+        }; 16];
+        let soft = [Vec3A::ZERO; 11];
+        for i in 1..=120 {
+            cloth.tick(&cached, &soft, f64::from(i) / 120.).unwrap();
+        }
+        let live = cloth.info();
+        assert_eq!(live["metrics_valid"], true);
+        assert_eq!(live["fine_metrics_valid"], false);
+        assert_eq!(live["constraint_counts_valid"], true);
+        assert_eq!(live["episode_id"], 1);
+        assert_eq!(live["steps"], 120);
+        assert!(live["active_contacts"].as_u64().unwrap() > 0);
+        assert!(live["max_proxy_displacement_m"].as_f64().unwrap() > 0.);
+        eprintln!(
+            "live={} contacts={} displacement_m={}",
+            live["steps"], live["active_contacts"], live["max_proxy_displacement_m"]
+        );
+        cloth.invalidate();
+        let stale = cloth.info();
+        eprintln!(
+            "invalidated={} contacts={} displacement_m={}",
+            stale["steps"], stale["active_contacts"], stale["max_proxy_displacement_m"]
+        );
+        assert_pending(&stale);
+        assert_eq!(stale["constraint_counts_valid"], true);
+        for key in [
+            "edge_constraints",
+            "area_constraints",
+            "bend_constraints",
+            "seams",
+            "pinned",
+            "soft_anchors",
+        ] {
+            assert_eq!(stale[key], live[key], "{key} static count changed");
+        }
+        assert_eq!(stale["episode_id"], live["episode_id"]);
+        // Initializing targets while paused is not a physics step.
+        cloth.targets(&cached, &soft, 1.1).unwrap();
+        let pending = cloth.info();
+        assert_eq!(pending["initialized"], true);
+        assert_eq!(pending["episode_id"], 2);
+        assert_pending(&pending);
+        cloth.tick(&cached, &soft, 1.1 + 1. / 120.).unwrap();
+        let fresh = cloth.info();
+        assert_eq!(fresh["metrics_valid"], true);
+        assert_eq!(fresh["steps"], 1);
+        assert_eq!(fresh["episode_id"], 2);
+        // Time discontinuity also invalidates observations before a new tick.
+        cloth.targets(&cached, &soft, 2.).unwrap();
+        let discontinuity = cloth.info();
+        assert_pending(&discontinuity);
+        assert_eq!(discontinuity["episode_id"], 3);
     }
 }

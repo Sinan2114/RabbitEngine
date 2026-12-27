@@ -1,7 +1,7 @@
 //! Implicit sparse-in-meaning/dense-small solve for 11 coupled 3-D modes.
 //! The coupling potential lives in world-relative displacement; equal/opposite
 //! edge forces transfer deformation between independent material-local frames.
-use super::{Mode, TissueInput, TISSUE_FIXED_STEP_S};
+use super::{Mode, ProjectionMetrics, TissueInput, TISSUE_FIXED_STEP_S};
 use crate::{anatomy_profile::NUM_TISSUE_ZONES as NZ, contact_load::*, math::*};
 const N: usize = NZ * 3;
 type Matrix = [[f64; N]; N];
@@ -174,6 +174,7 @@ pub(super) fn step(
     m: &mut [Mode; NZ],
     edges: &[TissueCoupling],
     i: &TissueInput,
+    projection: &mut ProjectionMetrics,
 ) -> NetworkMetrics {
     let h = TISSUE_FIXED_STEP_S;
     let mut a = [[0.; N]; N];
@@ -329,17 +330,22 @@ pub(super) fn step(
     // common modal scale. This correction is deliberately dissipative and
     // can affect remote modes only in that exceptional clamp case.
     let mut clipped = false;
-    for z in m.iter_mut() {
-        clipped |= z.project();
+    for (i, z) in m.iter_mut().enumerate() {
+        let sample = z.project();
+        clipped |= sample.clipped;
+        projection.zones[i].record(sample);
     }
     if clipped {
         let after = energy(m, edges);
         if after > before && after > 1e-20 {
             let f = (before / after).max(0.).sqrt();
+            let mut max_correction_m: f64 = 0.;
             for z in m.iter_mut() {
+                max_correction_m = max_correction_m.max(norm(z.q) * (1. - f));
                 z.q = mul(z.q, f);
                 z.v = mul(z.v, f);
             }
+            projection.energy_scale.record(max_correction_m);
         }
     }
     let mut out = NetworkMetrics {

@@ -146,8 +146,18 @@ pub(crate) fn nav(ui: &mut egui::Ui, on: bool, label: &str) -> egui::Response {
     crate::ux_smoke::tag(r, label)
 }
 impl Editor {
+    pub(crate) fn open_scene_page(&mut self) {
+        self.panels.inspector = true;
+        self.panels.inspector_tab = 0;
+        if self.panels.debug_tab == 3 {
+            self.panels.debug = false;
+            self.panels.debug_tab = 0;
+        }
+    }
+
     fn route(&mut self, action: Action, ctx: &egui::Context) {
         match action {
+            Page(0) => self.open_scene_page(),
             Page(3) => self.panels.open_physics(),
             Page(4) => self.open_body(),
             Page(5) => {

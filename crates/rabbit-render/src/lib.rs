@@ -45,6 +45,8 @@ struct Uniforms {
     wet: [f32; 4],
     wet_spot: [f32; 4],
     display: [f32; 4],
+    // Parallel orthographic rays share one world-space direction towards the eye.
+    ortho_to_eye: [f32; 4],
 }
 impl Camera {
     fn uniforms(self, aspect: f32, m: Dielectric) -> RenderResult<Uniforms> {
@@ -68,6 +70,7 @@ impl Camera {
         let w = h * aspect;
         let vp = Mat4::orthographic_rh(-w, w, -h, h, self.near_m, self.far_m)
             * Mat4::look_at_rh(eye, target, up.normalize());
+        let to_eye = (eye - target).normalize();
         Ok(Uniforms {
             vp: vp.to_cols_array_2d(),
             eye_roughness: [eye.x, eye.y, eye.z, m.perceptual_roughness],
@@ -83,6 +86,7 @@ impl Camera {
             wet: [0.; 4],
             wet_spot: [0.; 4],
             display: [0.; 4],
+            ortho_to_eye: [to_eye.x, to_eye.y, to_eye.z, 0.],
         })
     }
 }
@@ -274,6 +278,78 @@ impl RgbaImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn orthographic_view_direction_is_normalized_and_distance_independent() {
+        let c = Camera {
+            eye: [3., 0., 4.],
+            target: [0.; 3],
+            up: [0., 1., 0.],
+            vertical_span_m: 1.,
+            near_m: 0.01,
+            far_m: 30.,
+        };
+        let far = Camera {
+            eye: [6., 0., 8.],
+            ..c
+        };
+        let material = Dielectric::default();
+        let a = c.uniforms(1., material).unwrap();
+        let b = far.uniforms(1., material).unwrap();
+        assert_eq!(a.ortho_to_eye, b.ortho_to_eye);
+        assert!(
+            Vec3::from_array([a.ortho_to_eye[0], a.ortho_to_eye[1], a.ortho_to_eye[2]])
+                .abs_diff_eq(Vec3::new(0.6, 0., 0.8), 1e-6)
+        );
+        assert_eq!(a.eye_roughness, [3., 0., 4., material.perceptual_roughness]);
+        assert_eq!(b.eye_roughness, [6., 0., 8., material.perceptual_roughness]);
+    }
+
+    #[test]
+    fn uniform_layout_matches_wgsl_view_and_shadow_prefix() {
+        use std::mem::{offset_of, size_of};
+        let offsets = [
+            ("vp", offset_of!(Uniforms, vp)),
+            ("eye_roughness", offset_of!(Uniforms, eye_roughness)),
+            ("base_reflectance", offset_of!(Uniforms, base_reflectance)),
+            ("scatter", offset_of!(Uniforms, scatter)),
+            ("light_vp", offset_of!(Uniforms, light_vp)),
+            ("shadow", offset_of!(Uniforms, shadow)),
+            ("wet", offset_of!(Uniforms, wet)),
+            ("wet_spot", offset_of!(Uniforms, wet_spot)),
+            ("display", offset_of!(Uniforms, display)),
+            ("ortho_to_eye", offset_of!(Uniforms, ortho_to_eye)),
+        ];
+        for (src, prefix_len, bytes) in [
+            (
+                include_str!("surface.wgsl"),
+                offsets.len(),
+                size_of::<Uniforms>(),
+            ),
+            (
+                include_str!("diffusion.wgsl"),
+                offsets.len(),
+                size_of::<Uniforms>(),
+            ),
+            (include_str!("shadow.wgsl"), 6, offset_of!(Uniforms, wet)),
+        ] {
+            let module = naga::front::wgsl::parse_str(src).unwrap();
+            let (_, view) = module
+                .types
+                .iter()
+                .find(|(_, ty)| ty.name.as_deref() == Some("View"))
+                .unwrap();
+            let naga::TypeInner::Struct { members, span } = &view.inner else {
+                panic!("expected WGSL View struct");
+            };
+            assert_eq!(members.len(), prefix_len);
+            assert_eq!(*span as usize, bytes);
+            for (member, (name, offset)) in members.iter().zip(offsets.iter()) {
+                assert_eq!(member.name.as_deref(), Some(*name));
+                assert_eq!(member.offset as usize, *offset, "{name}");
+            }
+        }
+    }
+
     #[test]
     fn rejects_parallel_camera() {
         let c = Camera {

@@ -1,6 +1,6 @@
 // Bounded 2-D screen-space approximation, not volumetric transport.
 // Reject background and depth discontinuities. Diffuse radiance only; specular remains sharp.
-struct View { vp:mat4x4<f32>,eye_roughness:vec4<f32>,base_reflectance:vec4<f32>,scatter:vec4<f32>,light_vp:mat4x4<f32>,shadow:vec4<f32>,wet:vec4<f32>,wet_spot:vec4<f32>,display:vec4<f32> }
+struct View { vp:mat4x4<f32>,eye_roughness:vec4<f32>,base_reflectance:vec4<f32>,scatter:vec4<f32>,light_vp:mat4x4<f32>,shadow:vec4<f32>,wet:vec4<f32>,wet_spot:vec4<f32>,display:vec4<f32>,ortho_to_eye:vec4<f32> }
 @group(0) @binding(0) var diffuse:texture_2d<f32>;
 @group(0) @binding(1) var spec:texture_2d<f32>;
 @group(0) @binding(2) var<uniform> view:View;

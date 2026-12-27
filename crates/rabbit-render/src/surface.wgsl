@@ -1,5 +1,5 @@
 // Original linear-light material: dielectric GGX and diffuse in separate targets.
-struct View { vp:mat4x4<f32>,eye_roughness:vec4<f32>,base_reflectance:vec4<f32>,scatter:vec4<f32>,light_vp:mat4x4<f32>,shadow:vec4<f32>,wet:vec4<f32>,wet_spot:vec4<f32>,display:vec4<f32> }
+struct View { vp:mat4x4<f32>,eye_roughness:vec4<f32>,base_reflectance:vec4<f32>,scatter:vec4<f32>,light_vp:mat4x4<f32>,shadow:vec4<f32>,wet:vec4<f32>,wet_spot:vec4<f32>,display:vec4<f32>,ortho_to_eye:vec4<f32> }
 @group(0) @binding(0) var<uniform> view:View;
 @group(1) @binding(0) var base_color_tex:texture_2d<f32>;
 @group(1) @binding(1) var mr_tex:texture_2d<f32>;
@@ -394,7 +394,7 @@ fn key_visibility(world:vec3<f32>,geom_n:vec3<f32>,l:vec3<f32>,world_dx:vec3<f32
 }
 struct GBuffer { @location(0) diffuse_coverage:vec4<f32>, @location(1) spec_distance:vec4<f32> }
 @fragment fn fs_main(i:V,@builtin(front_facing) front:bool)->GBuffer{
-    var n=normalize(i.normal)*select(-1.,1.,front);let geom_n=n;let v=normalize(view.eye_roughness.xyz-i.world);
+    var n=normalize(i.normal)*select(-1.,1.,front);let geom_n=n;let v=view.ortho_to_eye.xyz;
     let dx=dpdx(i.world);let dy=dpdy(i.world);let ux=dpdx(i.uv_mode.xy);let uy=dpdy(i.uv_mode.xy);
     // Material coordinates are frozen at bind time: no camera/world-space texture swimming.
     let low=noise(i.reference*72.)-0.5;let high=noise(i.reference*510.)-0.5;

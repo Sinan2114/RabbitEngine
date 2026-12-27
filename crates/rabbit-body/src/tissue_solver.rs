@@ -128,6 +128,64 @@ pub struct LocalTissueState {
     pub kinetic_energy_j: f64,
 }
 
+/// Maximum and count of positive corrections, in meters, across one advance.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ConstraintProjectionMetrics {
+    pub count: u64,
+    pub max_correction_m: f64,
+}
+impl ConstraintProjectionMetrics {
+    fn record(&mut self, correction_m: f64) {
+        if correction_m > 0. {
+            self.count += 1;
+            self.max_correction_m = self.max_correction_m.max(correction_m);
+        }
+    }
+}
+
+/// One zone's projection diagnostics (not a contact force or stress estimate).
+/// Correction is attributed in radius-first order: the radial part takes the
+/// candidate to the radial bound; attachments count only the additional part
+/// of the same min-scale correction. A tick may therefore count in both.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ZoneProjectionMetrics {
+    pub radial: ConstraintProjectionMetrics,
+    pub attachment: ConstraintProjectionMetrics,
+    pub max_total_correction_m: f64,
+    /// Maximum material-local outward velocity removed by the combined projection.
+    pub max_removed_outward_speed_m_s: f64,
+}
+impl ZoneProjectionMetrics {
+    fn record(&mut self, sample: ProjectionObservation) {
+        self.radial.record(sample.radial_correction_m);
+        self.attachment.record(sample.attachment_correction_m);
+        self.max_total_correction_m = self.max_total_correction_m.max(sample.total_correction_m);
+        self.max_removed_outward_speed_m_s = self
+            .max_removed_outward_speed_m_s
+            .max(sample.removed_outward_speed_m_s);
+    }
+}
+
+/// Counts/single-tick maxima over every completed fixed 240-Hz substep of
+/// the most recent successful `advance`, in canonical `TISSUE_ZONES` order.
+/// The separate energy-scale metric is for the common network correction,
+/// not another radial or attachment event. Configuration changes are excluded.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ProjectionMetrics {
+    pub steps: u64,
+    pub zones: [ZoneProjectionMetrics; NUM_TISSUE_ZONES],
+    pub energy_scale: ConstraintProjectionMetrics,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ProjectionObservation {
+    clipped: bool,
+    radial_correction_m: f64,
+    attachment_correction_m: f64,
+    total_correction_m: f64,
+    removed_outward_speed_m_s: f64,
+}
+
 #[derive(Clone, Copy)]
 struct Mode {
     q: V,
@@ -171,7 +229,7 @@ impl Mode {
         self.limit = self.params.max_displacement_m * (1. - 0.65 * support);
         self.omega_squared.map(|w| 2. * zeta * w.sqrt())
     }
-    fn step(&mut self, k: ZoneKinematics, g: V, s: f64, a: f64) {
+    fn step(&mut self, k: ZoneKinematics, g: V, s: f64, a: f64) -> ProjectionObservation {
         let h = TISSUE_FIXED_STEP_S;
         let damping = self.coefficients(s, a);
         let r = k.orientation;
@@ -201,23 +259,32 @@ impl Mode {
         });
         self.v = solve_columns(matrix, rhs);
         self.q = add(self.q, mul(self.v, h));
-        self.project();
+        let projection = self.project();
         self.last = k;
+        projection
     }
-    fn project(&mut self) -> bool {
+    fn project(&mut self) -> ProjectionObservation {
         let n = norm(self.q);
-        let scale = (if n > self.limit { self.limit / n } else { 1. })
-            .min(self.attachments.map(|a| a.scale(self.q)).unwrap_or(1.));
+        let radial_scale = if n > self.limit { self.limit / n } else { 1. };
+        let scale = radial_scale.min(self.attachments.map(|a| a.scale(self.q)).unwrap_or(1.));
         if scale < 1. {
+            // Exactly the previous single min-scale projection. The partition
+            // below is diagnostic only; it does not apply additional impulses.
             self.q = mul(self.q, scale);
             let u = unit(self.q);
             let outward = dot(u, self.v);
             if outward > 0. {
                 self.v = sub(self.v, mul(u, outward));
             }
-            true
+            ProjectionObservation {
+                clipped: true,
+                radial_correction_m: n * (1. - radial_scale),
+                attachment_correction_m: n * (radial_scale - scale),
+                total_correction_m: n * (1. - scale),
+                removed_outward_speed_m_s: outward.max(0.),
+            }
         } else {
-            false
+            ProjectionObservation::default()
         }
     }
     fn local(&self) -> LocalTissueState {
@@ -260,6 +327,7 @@ pub struct TissueSolver {
     modes: [Mode; NUM_TISSUE_ZONES],
     couplings: Vec<TissueCoupling>,
     network: NetworkMetrics,
+    projection: ProjectionMetrics,
     accumulator_s: f64,
     steps: u64,
 }
@@ -282,6 +350,7 @@ impl TissueSolver {
                 active_set_converged: true,
                 ..NetworkMetrics::default()
             },
+            projection: ProjectionMetrics::default(),
             accumulator_s: 0.,
             steps: 0,
         })
@@ -294,6 +363,7 @@ impl TissueSolver {
                 "invalid time step, SI kinematics, orientation or activation",
             ));
         }
+        self.begin_projection_window();
         self.accumulator_s += dt_s;
         while self.accumulator_s + 1e-12 >= TISSUE_FIXED_STEP_S {
             self.accumulator_s = (self.accumulator_s - TISSUE_FIXED_STEP_S).max(0.);
@@ -304,12 +374,13 @@ impl TissueSolver {
     pub(crate) fn step_fixed_unchecked(&mut self, input: &TissueInput) {
         if self.couplings.is_empty() && input.loads.iter().all(|l| *l == ZoneLoad::None) {
             for (i, m) in self.modes.iter_mut().enumerate() {
-                m.step(
+                let sample = m.step(
                     input.zones[i],
                     input.gravity_m_s2,
                     input.support,
                     input.activation[i],
                 );
+                self.projection.zones[i].record(sample);
             }
             self.network = NetworkMetrics {
                 active_set_converged: true,
@@ -317,8 +388,14 @@ impl TissueSolver {
                 ..NetworkMetrics::default()
             };
         } else {
-            self.network = network::step(&mut self.modes, &self.couplings, input);
+            self.network = network::step(
+                &mut self.modes,
+                &self.couplings,
+                input,
+                &mut self.projection,
+            );
         }
+        self.projection.steps += 1;
         self.steps += 1;
     }
     pub(crate) fn scale_regional_tissue(
@@ -399,9 +476,18 @@ impl TissueSolver {
         r.total_internal_energy_j = network::energy(&self.modes, &self.couplings);
         r
     }
+    pub(crate) fn begin_projection_window(&mut self) {
+        self.projection = ProjectionMetrics::default();
+    }
+    /// The latest advance window, including all substeps, even if the last
+    /// substep had no clipping. A successful zero-tick advance is empty.
+    pub fn projection_metrics(&self) -> ProjectionMetrics {
+        self.projection
+    }
     pub(crate) fn reset_clock(&mut self) {
         self.steps = 0;
         self.accumulator_s = 0.;
+        self.begin_projection_window();
     }
     pub fn steps(&self) -> u64 {
         self.steps

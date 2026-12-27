@@ -14,11 +14,71 @@ use std::path::PathBuf;
 #[derive(Default)]
 pub(crate) struct CharacterPanel {
     pub(crate) draft: BodyShape,
-    pub(crate) undo: Option<BodyShape>,
+    history: Vec<BodyShape>,
+    history_cursor: usize,
+    binding: Option<(Asset, String)>,
     pub(crate) reference: Option<Scene>,
     pub(crate) reference_key: Option<ReferenceKey>,
     pub(crate) filename: String,
     pub(crate) message: Option<(bool, String)>,
+}
+impl CharacterPanel {
+    const HISTORY_LIMIT: usize = 33; // one baseline + 32 committed edits
+    pub(crate) fn reset_binding(&mut self, asset: Asset, profile: &str, applied: BodyShape) {
+        self.binding = Some((asset, profile.to_owned()));
+        self.history = vec![applied];
+        self.history_cursor = 0;
+        self.draft = applied;
+        self.message = None;
+    }
+
+    fn ensure_binding(&mut self, asset: Asset, profile: &str, applied: BodyShape) {
+        let same_binding = self
+            .binding
+            .as_ref()
+            .is_some_and(|(a, p)| *a == asset && p == profile);
+        if !same_binding || self.history.get(self.history_cursor) != Some(&applied) {
+            self.reset_binding(asset, profile, applied);
+        }
+    }
+
+    fn record_applied(&mut self, old: BodyShape, shape: BodyShape) {
+        // Only successful scene mutations reach this method; equal values do
+        // not create a command or discard a Redo branch.
+        if self.history.get(self.history_cursor) != Some(&old) {
+            self.history = vec![old];
+            self.history_cursor = 0;
+        }
+        if old != shape {
+            self.history.truncate(self.history_cursor + 1);
+            self.history.push(shape);
+            if self.history.len() > Self::HISTORY_LIMIT {
+                self.history.remove(0);
+            }
+            self.history_cursor = self.history.len() - 1;
+        }
+        self.draft = shape;
+    }
+
+    fn undo_target(&self) -> Option<BodyShape> {
+        self.history_cursor
+            .checked_sub(1)
+            .and_then(|i| self.history.get(i))
+            .copied()
+    }
+    fn redo_target(&self) -> Option<BodyShape> {
+        self.history.get(self.history_cursor + 1).copied()
+    }
+    fn accept_undo(&mut self, shape: BodyShape) {
+        assert_eq!(self.undo_target(), Some(shape));
+        self.history_cursor -= 1;
+        self.draft = shape;
+    }
+    fn accept_redo(&mut self, shape: BodyShape) {
+        assert_eq!(self.redo_target(), Some(shape));
+        self.history_cursor += 1;
+        self.draft = shape;
+    }
 }
 /// Stock A/B is static geometry. Reuse identical pixels until camera or material changes.
 #[derive(Clone, Copy, PartialEq)]
@@ -143,10 +203,12 @@ fn load(name: &str) -> RenderResult<Value> {
 }
 impl Editor {
     pub(crate) fn open_body(&mut self) {
-        if self.panels.inspector_tab != 4 {
-            self.body_editor.draft = self.scene.body_shape();
-            self.body_editor.undo = None;
-            self.body_editor.message = None;
+        if self.scene.asset.body_shape_support().is_ok() {
+            self.body_editor.ensure_binding(
+                self.scene.asset,
+                &self.scene.bound_profile_id,
+                self.scene.body_shape(),
+            );
         }
         self.panels.inspector = true;
         self.panels.inspector_tab = 4;
@@ -167,7 +229,7 @@ impl Editor {
             self.clear_body_reference();
             return;
         }
-        if !self.scene.asset.is_local_asset() {
+        if self.scene.asset.body_shape_support().is_err() {
             return;
         }
         self.cancel_lab();
@@ -181,8 +243,8 @@ impl Editor {
             }
         }
         self.scene.source_pose();
-        self.running = false;
-        self.carry = 0.;
+        self.set_playback_running(false);
+        self.discard_clock_carry();
         let mut p = self.scene.p.clone();
         p.motion = rabbit_body::BodyMotion::Stand;
         let result = Scene::new(self.scene.asset, p, false).and_then(|mut s| {
@@ -206,7 +268,8 @@ impl Editor {
         self.body_editor.message = Some((error, text.clone()));
         self.log(error, text);
     }
-    pub(crate) fn apply_body(&mut self, shape: BodyShape) -> RenderResult<()> {
+    fn apply_body_to_scene(&mut self, shape: BodyShape) -> RenderResult<()> {
+        self.scene.asset.body_shape_support()?;
         if self.lab.active() {
             return Err("Finish or cancel the physics experiment before editing shape".into());
         }
@@ -220,8 +283,6 @@ impl Editor {
                 .enter_contact(rabbit_lab::model_contact::ContactTool::None)?;
         }
         self.scene.set_body_shape(shape)?;
-        self.body_editor.undo = Some(old);
-        self.body_editor.draft = shape;
         self.log(
             false,
             format!(
@@ -231,40 +292,102 @@ impl Editor {
         );
         Ok(())
     }
+    pub(crate) fn apply_body(&mut self, shape: BodyShape) -> RenderResult<()> {
+        let old = self.scene.body_shape();
+        self.apply_body_to_scene(shape)?;
+        self.body_editor.record_applied(old, shape);
+        Ok(())
+    }
+
+    fn undo_body(&mut self) -> RenderResult<()> {
+        let shape = self
+            .body_editor
+            .undo_target()
+            .ok_or("No previous applied shape")?;
+        self.apply_body_to_scene(shape)?;
+        self.body_editor.accept_undo(shape);
+        Ok(())
+    }
+
+    fn redo_body(&mut self) -> RenderResult<()> {
+        let shape = self
+            .body_editor
+            .redo_target()
+            .ok_or("No later applied shape")?;
+        self.apply_body_to_scene(shape)?;
+        self.body_editor.accept_redo(shape);
+        Ok(())
+    }
+
     pub(super) fn body_inspector(&mut self, ui: &mut egui::Ui) {
-        if self.scene.asset == Asset::LocalSample {
-            ui.strong("LocalSample v1 · imported character");
-            ui.label("The original authored body and outfit are preserved. Proportion sliders require a separate LocalSample-specific calibration.");
-            ui.small("Source pose and experimental retarget are available in the viewport. LocalAsset remains a legacy recovery asset.");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let choices = [
+            (
+                Asset::LegacyModel,
+                "Local LocalAsset",
+                "body:open-local_asset",
+            ),
+            (
+                Asset::LegacyModelNeutral,
+                "Neutral proxy",
+                "body:open-neutral",
+            ),
+        ];
+        if let Err(reason) = self.scene.asset.body_shape_support() {
+            ui.strong("Shape editing unavailable");
+            ui.label(reason);
+            ui.small("Your current model stays open. Choose a prepared compatible model only if you want to edit proportions.");
+            ui.separator();
+            ui.strong("Compatible models");
+            for (asset, label, key) in choices {
+                let ready = asset.body_shape_files(&root, rabbit_body::Detail::Far);
+                let mut response = crate::ux_smoke::tag(
+                    ui.add_enabled(ready.is_ok(), egui::Button::new(format!("Open {label}"))),
+                    key,
+                );
+                if let Err(e) = ready {
+                    response = response.on_disabled_hover_text(e.to_string());
+                    ui.small(e.to_string());
+                }
+                if response.clicked() {
+                    self.switch_asset(asset);
+                    return;
+                }
+            }
+            ui.add_space(6.);
+            if crate::ux_smoke::tag(ui.button("Back to Scene"), "body:back").clicked() {
+                self.open_scene_page();
+            }
+            if let Some(error) = &self.asset_error {
+                ui.colored_label(Color32::LIGHT_RED, error);
+            }
             return;
         }
 
         ui.weak("Edit the visible shape of a bound character.");
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_label(self.scene.asset == Asset::LegacyModel, "Local LocalAsset")
-                .clicked()
-            {
-                self.switch_asset(Asset::LegacyModel);
-            }
-            if ui
-                .selectable_label(
-                    self.scene.asset == Asset::LegacyModelNeutral,
-                    "Neutral proxy",
-                )
-                .clicked()
-            {
-                self.switch_asset(Asset::LegacyModelNeutral);
+            for (asset, label, _) in choices {
+                let ready = asset.body_shape_files(&root, rabbit_body::Detail::Far);
+                let response = ui
+                    .add_enabled_ui(ready.is_ok(), |ui| {
+                        ui.selectable_label(self.scene.asset == asset, label)
+                    })
+                    .inner;
+                let response = if let Err(e) = ready {
+                    response.on_disabled_hover_text(e.to_string())
+                } else {
+                    response
+                };
+                if response.clicked() {
+                    self.switch_asset(asset);
+                }
             }
         });
-        if !self.scene.asset.is_local_asset() {
-            ui.separator();
-            ui.label("Body shape presets require Local LocalAsset or its neutral derivative.");
-            if ui.button("Open Local LocalAsset").clicked() {
-                self.switch_asset(Asset::LegacyModel);
-            }
-            return;
-        }
+        self.body_editor.ensure_binding(
+            self.scene.asset,
+            &self.scene.bound_profile_id,
+            self.scene.body_shape(),
+        );
         let profile = self.scene.rig().anatomy();
         ui.horizontal_wrapped(|ui| {
             ui.label("Source");
@@ -295,11 +418,14 @@ impl Editor {
                     if let Err(e)=result{self.body_message(true,e.to_string());}else{self.body_message(false,"Shape applied to scene".into());}
                 }
                 if ui.add_enabled(dirty,egui::Button::new("Cancel")).clicked(){self.body_editor.draft=current;}
-                if ui.add_enabled(self.body_editor.undo.is_some(),egui::Button::new("Undo")).clicked(){
-                    if let Some(s)=self.body_editor.undo{let r=self.apply_body(s);if let Err(e)=r{self.body_message(true,e.to_string());}}
+                if ui.add_enabled(self.body_editor.undo_target().is_some(),egui::Button::new("Undo")).clicked(){
+                    if let Err(e)=self.undo_body(){self.body_message(true,e.to_string());}
+                }
+                if ui.add_enabled(self.body_editor.redo_target().is_some(),egui::Button::new("Redo")).clicked(){
+                    if let Err(e)=self.redo_body(){self.body_message(true,e.to_string());}
                 }
                 if ui.add_enabled(current!=BodyShape::default()||dirty,egui::Button::new("Reset")).clicked(){
-                    let result=self.apply_body(BodyShape::default());self.body_editor.draft=BodyShape::default();if let Err(e)=result{self.body_message(true,e.to_string());}
+                    if let Err(e)=self.apply_body(BodyShape::default()){self.body_message(true,e.to_string());}
                 }
             });
             if dirty{ui.colored_label(super::workspace::WARN,"Draft not applied");}
@@ -431,6 +557,16 @@ impl Editor {
             chest_scale: 1.04,
             glute_scale: 0.97,
         };
+        let c = BodyShape {
+            waist_scale: 0.98,
+            hip_scale: 1.02,
+            ..Default::default()
+        };
+        let d = BodyShape {
+            waist_scale: 1.02,
+            hip_scale: 0.99,
+            ..Default::default()
+        };
         match self.frames {
             2 => {
                 self.apply_body(test).expect("apply valid shape");
@@ -465,6 +601,51 @@ impl Editor {
                 assert!(self.body_editor.reference.is_some());
                 self.panels.body_reference_toggle = true;
             }
+            12 => self.apply_body(c).expect("second committed edit"),
+            14 => {
+                self.undo_body().expect("undo C");
+                assert_eq!(self.scene.body_shape(), test);
+            }
+            16 => {
+                self.undo_body().expect("undo B");
+                assert_eq!(self.scene.body_shape(), BodyShape::default());
+            }
+            18 => {
+                self.redo_body().expect("redo B");
+                assert_eq!(self.scene.body_shape(), test);
+            }
+            20 => {
+                self.apply_body(d).expect("new history branch");
+                assert!(self.body_editor.redo_target().is_none());
+            }
+            22 => {
+                self.body_editor.draft = c;
+                let cursor = self.body_editor.history_cursor;
+                let invalid = BodyShape {
+                    waist_scale: f32::NAN,
+                    ..c
+                };
+                assert!(self.apply_body(invalid).is_err());
+                assert_eq!(self.body_editor.history_cursor, cursor);
+                assert_eq!(self.scene.body_shape(), d);
+                assert_eq!(self.body_editor.draft, c);
+            }
+            24 => self.open_scene_page(),
+            26 => {
+                self.open_body();
+                assert_eq!(self.body_editor.draft, c);
+                assert_eq!(self.scene.body_shape(), d);
+            }
+            28 => {
+                let v = load(&self.body_editor.filename).expect("reload prior saved shape");
+                let p = decode(&v, self.scene.asset, &self.scene.bound_profile_id)
+                    .expect("valid preset");
+                self.apply_body(p).expect("restore saved shape");
+                if self.body_editor.reference.is_none() {
+                    self.body_reference();
+                    self.panels.body_reference_toggle = true;
+                }
+            }
             40 => {
                 if let Some(path) = self.screenshot.take() {
                     self.capture_ui(ctx, path);
@@ -477,7 +658,9 @@ impl Editor {
                     Some(BodyShape::default())
                 );
                 assert!(self.compare_texture.is_some());
-                println!("body_workflows=pass shape apply save reset reload stock_compare");
+                println!(
+                    "body_workflows=pass shape apply save reset reload undo redo branch_reject draft_page_roundtrip stock_compare"
+                );
             }
             _ => {}
         }
@@ -518,6 +701,80 @@ fn scale_control(ui: &mut egui::Ui, title: &str, value: &mut f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn two_consecutive_undos_return_original_shape() {
+        let a = BodyShape::default();
+        let b = BodyShape {
+            waist_scale: 0.96,
+            ..a
+        };
+        let c = BodyShape {
+            hip_scale: 1.04,
+            ..b
+        };
+        let mut panel = CharacterPanel::default();
+        panel.record_applied(a, b);
+        panel.record_applied(b, c);
+        let first = panel.undo_target().unwrap();
+        assert_eq!(first, b);
+        panel.accept_undo(first);
+        let second = panel.undo_target().unwrap();
+        assert_eq!(second, a);
+        panel.accept_undo(second);
+        assert!(panel.undo_target().is_none());
+        assert_eq!(panel.draft, a);
+        panel.accept_redo(panel.redo_target().unwrap());
+        assert_eq!(panel.draft, b);
+        let d = BodyShape {
+            hip_scale: 0.98,
+            ..b
+        };
+        panel.record_applied(b, d);
+        assert!(panel.redo_target().is_none());
+        panel.record_applied(d, d);
+        assert_eq!(panel.undo_target(), Some(b));
+    }
+
+    #[test]
+    fn draft_survives_page_sync_and_history_is_bounded_to_instance() {
+        let a = BodyShape::default();
+        let b = BodyShape {
+            waist_scale: 1.04,
+            ..a
+        };
+        let draft = BodyShape {
+            hip_scale: 0.96,
+            ..b
+        };
+        let mut panel = CharacterPanel::default();
+        panel.reset_binding(Asset::LegacyModel, "p", a);
+        panel.record_applied(a, b);
+        panel.draft = draft;
+        panel.ensure_binding(Asset::LegacyModel, "p", b);
+        assert_eq!(panel.draft, draft);
+        assert_eq!(panel.undo_target(), Some(a));
+        let mut old = b;
+        for i in 0..80 {
+            let shape = if i % 2 == 0 { a } else { b };
+            panel.record_applied(old, shape);
+            old = shape;
+        }
+        assert_eq!(panel.history.len(), CharacterPanel::HISTORY_LIMIT);
+        panel.reset_binding(Asset::LegacyModelNeutral, "p", a);
+        assert_eq!(panel.draft, a);
+        assert!(panel.undo_target().is_none());
+        assert!(panel.redo_target().is_none());
+    }
+
+    #[test]
+    fn v1_presets_preserve_legacy_format() {
+        let a = json!({"schema":"rabbit.character-shape","version":1,"asset":"local_asset","bound_profile":"p","shape":{"waist_scale":0.95,"hip_scale":1.05}});
+        let s = decode(&a, Asset::LegacyModel, "p").unwrap();
+        assert_eq!(s.chest_scale, 1.);
+        assert_eq!(s.glute_scale, 1.);
+        assert_eq!(s.waist_scale, 0.95);
+    }
+
     #[test]
     fn safe_profile_round_trip() {
         let s = BodyShape {

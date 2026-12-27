@@ -116,7 +116,7 @@ impl Default for Panels {
         }
     }
 }
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Timings {
     pub sim_ms: f64,
     pub visual_ms: f64,
@@ -124,6 +124,9 @@ pub(crate) struct Timings {
     pub read_ms: f64,
     pub transfer_ms: f64,
     pub gpu_ms: Option<f64>,
+    pub gpu_sample_frame: Option<u32>,
+    pub gpu_sample_scene: Option<u64>,
+    pub query_ms: f64,
 }
 
 pub(crate) fn configure(ctx: &egui::Context) {
@@ -261,12 +264,19 @@ impl Editor {
         match Scene::new(asset, p, asset == Asset::Cc0) {
             Ok(s) => {
                 self.scene = s;
+                self.scene_generation += 1;
+                self.timings.gpu_ms = None;
+                self.timings.gpu_sample_frame = None;
+                self.timings.gpu_sample_scene = None;
                 self.tool_ui = Default::default();
-                self.body_editor.draft = self.scene.body_shape();
-                self.body_editor.undo = None;
+                self.body_editor.reset_binding(
+                    self.scene.asset,
+                    &self.scene.bound_profile_id,
+                    self.scene.body_shape(),
+                );
                 self.panels.body_reference_toggle = false;
                 self.running = self.scene.retarget;
-                self.carry = 0.;
+                self.restart_playback_clock();
                 self.acceleration = [0.; 3];
                 self.asset_error = None;
                 self.samples_ms.clear();
@@ -287,23 +297,22 @@ impl Editor {
         self.cancel_lab();
         if self.scene.asset.is_local() {
             self.scene.source_pose();
-            self.running = false;
-            self.carry = 0.;
+            self.set_playback_running(false);
+            self.discard_clock_carry();
             self.log(false, "Selected asset source pose restored".into());
         }
     }
     pub(super) fn toggle_play(&mut self) {
         if !self.scene.retarget {
             self.activate_retarget();
-            self.running = false;
+            self.set_playback_running(false);
         }
-        self.running = !self.running;
-        self.carry = 0.;
+        self.set_playback_running(!self.running);
     }
     pub(super) fn single_step(&mut self) {
         self.activate_retarget();
-        self.running = false;
-        self.carry = 0.;
+        self.set_playback_running(false);
+        self.discard_clock_carry();
         let r = self.advance_tick();
         self.handle(r, "Single fixed step");
     }
@@ -413,6 +422,9 @@ impl Editor {
     }
     pub(crate) fn capture_ui(&mut self, ctx: &egui::Context, path: PathBuf) {
         let reports = self.capture_reports.clone();
+        let receipt = self.capture_receipt.clone();
+        receipt.begin(&path);
+        let repaint = ctx.clone();
         ctx.request_screenshot(move |image| {
             let rgba = image.pixels().iter().flat_map(|p| p.to_array()).collect();
             let screenshot = rabbit_render::RgbaImage {
@@ -420,13 +432,15 @@ impl Editor {
                 height: image.resolution()[1] as u32,
                 rgba,
             };
-            let result = screenshot.save_png(&path);
+            let result = crate::capture::save_screenshot(&screenshot, &path);
+            receipt.finish(&path, &result);
             if let Ok(mut messages) = reports.lock() {
                 messages.push(match result {
                     Ok(()) => (false, format!("Saved screenshot: {}", path.display())),
-                    Err(e) => (true, format!("Capture failed: {e}")),
+                    Err(e) => (true, e),
                 });
             }
+            repaint.request_repaint();
         });
     }
     pub(super) fn request_user_capture(&mut self, ctx: &egui::Context) {
@@ -440,9 +454,28 @@ impl Editor {
             .timings
             .gpu_ms
             .map_or("null".into(), |v| format!("{v:.6}"));
-        let json=format!("{{\n\"scene\":{},\n\"parameters\":{},\n\"adapter\":{},\n\"editor\":{{\"fps_ewma\":{:.4},\"p50_ms\":{:.4},\"p95_ms\":{:.4},\"sim_ms\":{:.4},\"visual_ms\":{:.4},\"submit_ms\":{:.4},\"readback_ms\":{:.4},\"texture_update_ms\":{:.4},\"gpu_sample_ms\":{},\"physical_scanout_verified\":false}}\n}}",self.scene.info(),self.scene.p.json(),self.scene.adapter(),self.fps,percentile(&self.samples_ms,0.5),self.p95(),self.timings.sim_ms,self.timings.visual_ms,self.timings.submit_ms,self.timings.read_ms,self.timings.transfer_ms,gpu);
+        let json = format!(
+            "{{\n\"scene\":{},\n\"parameters\":{},\n\"adapter\":{},\n\"editor\":{{\"fps_ewma\":{:.4},\"p50_ms\":{:.4},\"p95_ms\":{:.4},\"sim_ms\":{:.4},\"visual_ms\":{:.4},\"submit_ms\":{:.4},\"readback_ms\":{:.4},\"texture_update_ms\":{:.4},\"gpu_sample_ms\":{},\"physical_scanout_verified\":false}}\n}}",
+            self.scene.info(),
+            self.scene.p.json(),
+            self.scene.adapter(),
+            self.fps,
+            percentile(&self.samples_ms, 0.5),
+            self.p95(),
+            self.timings.sim_ms,
+            self.timings.visual_ms,
+            self.timings.submit_ms,
+            self.timings.read_ms,
+            self.timings.transfer_ms,
+            gpu
+        );
         let result = artifact_path("metrics", "json").and_then(|p| {
-            std::fs::write(&p, json)?;
+            let mut value: serde_json::Value = serde_json::from_str(&json)?;
+            value["editor"]["frame_profile"] = self.profile.export();
+            value["editor"]["clock"] = self.clock_json();
+            value["editor"]["gpu_sample_frame"] = serde_json::json!(self.timings.gpu_sample_frame);
+            value["editor"]["gpu_sample_scene"] = serde_json::json!(self.timings.gpu_sample_scene);
+            std::fs::write(&p, serde_json::to_string_pretty(&value)?)?;
             Ok(p)
         });
         match result {
@@ -651,7 +684,7 @@ impl Editor {
                                 .clicked()
                             {
                                 self.activate_retarget();
-                                self.running = true;
+                                self.set_playback_running(true);
                             }
                         });
                         muted(
@@ -673,7 +706,7 @@ impl Editor {
                             if crate::ux_smoke::tag(ui.selectable_label(self.scene.retarget&&self.scene.p.motion==m,label),label).clicked()
                             {
                                 self.activate_retarget();
-                                self.running = true;
+                                self.set_playback_running(true);
                                 self.scene.p.motion = m;
                                 self.log(false, format!("Motion: {label}"));
                             }
@@ -1126,21 +1159,27 @@ impl Editor {
                             metric(
                                 ui,
                                 "GPU passes (sample)",
-                                self.timings
-                                    .gpu_ms
-                                    .map_or("Unavailable".into(), |v| format!("{v:.3} ms")),
+                                self.timings.gpu_ms.map_or("Unavailable".into(), |v| {
+                                    format!(
+                                        "{v:.3} ms · #{}",
+                                        self.timings.gpu_sample_frame.unwrap_or(0)
+                                    )
+                                }),
                             );
                             if self.compare {
                                 metric(ui, "Comparison pass", format!("{:.2} ms", self.compare_ms));
                             }
                             metric(ui, "Editor work", format!("{:.2} ms", self.work_ms));
+                            metric(ui,"Primary draws / captures",format!("{} / {}",self.primary_counts.draws,self.primary_counts.captures));
+                            metric(ui,"Primary cache hits",self.primary_counts.cache_hits.to_string());
                         });
                     muted(
                         ui,
-                        "GPU timestamps sampled every 60 frames. No physical scanout measurement.",
+                        "GPU timestamps sampled on drawn frames. UI-loop FPS includes cached views; no physical scanout measurement.",
                     );
                     if ui.button("Clear timing history").clicked() {
                         self.samples_ms.clear();
+                        self.profile.clear();
                     }
                 });
             ui.separator();
@@ -1402,6 +1441,9 @@ impl Editor {
                 });
             }
         }
+        if self.primary_stale {
+            ui.colored_label(WARN, "Last valid frame — scene render failed; see Console.");
+        }
         self.camera.nav_focus = false;
         if !self.compare {
             self.view_pane(ui, false);
@@ -1660,8 +1702,31 @@ fn plot(ui: &mut egui::Ui, data: &VecDeque<f64>) {
         p.add(egui::Shape::line(pts, Stroke::new(1.5, ACCENT)));
     }
 }
+impl Editor {
+    fn poll_bounded_close(&mut self, ctx: &egui::Context) {
+        let Some(finished) = self.bounded_finished_at else {
+            return;
+        };
+        // A screenshot command is asynchronous. Once the final UI frame and
+        // counters are frozen, wait only for the required callback (or a finite
+        // timeout). A closing repaint cannot advance simulation or report twice.
+        if self.capture_receipt.waiting() && finished.elapsed() < std::time::Duration::from_secs(3)
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(15));
+        } else {
+            if self.capture_receipt.waiting() {
+                self.capture_receipt.timeout();
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
 impl eframe::App for Editor {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if self.bounded_finished_at.is_some() {
+            return;
+        }
         if self.camera_smoke {
             crate::ux_smoke::camera_input(self.frames, ctx, input);
         } else if self.tool_smoke.is_some() {
@@ -1673,6 +1738,10 @@ impl eframe::App for Editor {
         }
     }
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        if self.bounded_finished_at.is_some() {
+            self.poll_bounded_close(ui.ctx());
+            return;
+        }
         if let Some(panel) = self.probe_panel.as_mut() {
             if panel.panel(ui, true) {
                 self.probe_panel = None;
@@ -1691,6 +1760,10 @@ impl eframe::App for Editor {
         let now = Instant::now();
         let dt = (now - self.previous).as_secs_f64();
         self.previous = now;
+        self.profile.begin(dt);
+        let ticks_before = self.completed_ticks;
+        let primary_before = self.primary_counts;
+        let secondary_before = self.secondary_counts;
         if self.frames > 0 {
             if self.samples_ms.len() == 240 {
                 self.samples_ms.pop_front();
@@ -1780,16 +1853,25 @@ impl eframe::App for Editor {
         if self.panels.inspector_tab != 5 {
             self.tool_ui.picking = false;
         }
+        self.pause_cache_tick(ui.ctx());
+        let sim_dt = self.clock_smoke_dt(dt);
+        let render_scene_id = self.scene_generation;
         let start = Instant::now();
-        if let Err(e) = self.step(dt, ui.ctx()) {
+        if let Err(e) = self.step(sim_dt, ui.ctx()) {
             self.running = false;
+            self.primary_key = None;
+            self.primary_stale = true;
             self.log(true, format!("Frame failed: {e}"));
-            if self.max_frames.is_some() {
+            if self.max_frames.is_some() || self.pause_cache_smoke.is_some() {
                 eprintln!("bounded editor failed: {e}");
                 std::process::exit(2);
             }
         }
         self.work_ms = start.elapsed().as_secs_f64() * 1000.;
+        self.verify_clock_smoke();
+        let render_timings = self.timings;
+        let render_compare_ms = self.compare_ms;
+        let ui_start = Instant::now();
         egui::Panel::top("workspace.toolbar").show(ui, |ui| self.workbar(ui));
         egui::Panel::bottom("workspace.status").show(ui, |ui| self.statusbar(ui));
         self.finder(ui.ctx());
@@ -1843,7 +1925,22 @@ impl eframe::App for Editor {
             self.verify_camera_smoke(ui.ctx());
         }
         self.frames += 1;
+        self.profile.finish(crate::profiling::Sample {
+            scene: render_scene_id,
+            scene_at_end: self.scene_generation,
+            frame: self.frames,
+            actual_ticks: self.completed_ticks - ticks_before,
+            queue: self.step_report,
+            stages: render_timings,
+            compare_ms: render_compare_ms,
+            work_ms: self.work_ms,
+            ui_assembly_ms: ui_start.elapsed().as_secs_f64() * 1000.,
+            render: self.primary_counts.since(primary_before),
+            secondary: self.secondary_counts.since(secondary_before),
+            ..Default::default()
+        });
         if !self.camera_smoke
+            && self.pause_cache_smoke.is_none()
             && self.tool_smoke.is_none()
             && !self.body_smoke
             && !self.ux_smoke
@@ -1851,6 +1948,8 @@ impl eframe::App for Editor {
             && !self.measured.smoke
             && !self.c2.smoke
             && !self.sweep_smoke
+            // The native GL integration reads the requested window on the
+            // following painted pass. Request before the freeze boundary.
             && self.frames == self.max_frames.map_or(90, |n| 90.min(n.saturating_sub(2)))
         {
             if let Some(path) = self.screenshot.take() {
@@ -1858,6 +1957,8 @@ impl eframe::App for Editor {
             }
         }
         if self.max_frames.is_some_and(|n| self.frames >= n) {
+            self.bounded_finished_at = Some(Instant::now());
+            self.running = false;
             if self.scene.cloth_enabled() {
                 println!("native_cloth={}", self.scene.cloth_info());
             }
@@ -1881,7 +1982,14 @@ impl eframe::App for Editor {
                 self.fps,
                 self.p95()
             );
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            println!("editor_clock={}", self.clock_json());
+            println!("editor_profile={}", self.profile.summary());
+            println!(
+                "editor_render_counts={}",
+                serde_json::json!({"primary":self.primary_counts.json(),"secondary":self.secondary_counts.json()})
+            );
+            self.poll_bounded_close(ui.ctx());
+            return;
         }
         ui.ctx().request_repaint();
     }

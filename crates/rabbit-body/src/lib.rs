@@ -39,8 +39,9 @@ use muscle::{EXTENSOR, FLEXOR};
 use rabbit_contracts::{SurfaceFrame, SurfaceSource, SurfaceTopology};
 use std::{f64::consts::FRAC_PI_2, fmt};
 pub use tissue_solver::{
-    LocalTissueState, Orientation, PoseDriver, TissueError, TissueInput, TissueSolver,
-    ZoneKinematics, EARTH_GRAVITY_M_S2, TISSUE_FIXED_STEP_S,
+    ConstraintProjectionMetrics, LocalTissueState, Orientation, PoseDriver, ProjectionMetrics,
+    TissueError, TissueInput, TissueSolver, ZoneKinematics, ZoneProjectionMetrics,
+    EARTH_GRAVITY_M_S2, TISSUE_FIXED_STEP_S,
 };
 pub const UPPER_M: f64 = 0.30;
 pub const LOWER_M: f64 = 0.27;

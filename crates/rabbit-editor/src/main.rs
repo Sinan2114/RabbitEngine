@@ -2,14 +2,18 @@ use eframe::egui::{self};
 mod band_ui;
 mod c2_report;
 mod camera_rig;
+mod capture;
 mod character_ui;
+mod clock;
 mod field_guide;
 mod holdout;
 mod measured;
 mod model_tool_ui;
+mod pause_cache;
 mod physics_lab;
 mod physics_ui;
 mod probe_ui;
+mod profiling;
 mod scene;
 mod sweep;
 mod sweep_ui;
@@ -60,13 +64,22 @@ struct Editor {
     acceleration: [f64; 3],
     zone: TissueZone,
     previous: Instant,
+    resumed_at: Option<Instant>,
     carry: f64,
+    step_report: clock::StepReport,
+    effect_clock: clock::EffectClock,
+    completed_ticks: u64,
+    wet_ticks: u64,
+    dropped_sim_s: f64,
+    discarded_on_pause_s: f64,
+    clock_smoke: bool,
     frame_ms: f64,
     work_ms: f64,
     fps: f64,
     logs: VecDeque<(bool, String)>,
     frames: u32,
     max_frames: Option<u32>,
+    bounded_finished_at: Option<Instant>,
     screenshot: Option<std::path::PathBuf>,
     samples_ms: VecDeque<f64>,
     exercise: bool,
@@ -75,8 +88,17 @@ struct Editor {
     hair_motion_smoke_detail: Option<rabbit_body::Detail>,
     panels: workspace::Panels,
     timings: workspace::Timings,
+    profile: profiling::Profile,
+    scene_generation: u64,
+    primary_counts: profiling::RenderCounts,
+    primary_key: Option<pause_cache::PrimaryKey>,
+    primary_stale: bool,
+    pause_cache_smoke: Option<pause_cache::Smoke>,
+    primary_smoke_hash: u64,
+    secondary_counts: profiling::RenderCounts,
     render_options: rabbit_render::RenderOptions,
     capture_reports: std::sync::Arc<std::sync::Mutex<Vec<(bool, String)>>>,
+    capture_receipt: capture::CaptureReceipt,
 }
 impl Editor {
     fn new(
@@ -139,13 +161,22 @@ impl Editor {
             acceleration: [0.; 3],
             zone: TissueZone::LeftChest,
             previous: Instant::now(),
+            resumed_at: None,
             carry: 0.,
+            step_report: Default::default(),
+            effect_clock: Default::default(),
+            completed_ticks: 0,
+            wet_ticks: 0,
+            dropped_sim_s: 0.,
+            discarded_on_pause_s: 0.,
+            clock_smoke: false,
             frame_ms: 0.,
             work_ms: 0.,
             fps: 0.,
             logs: VecDeque::new(),
             frames: 0,
             max_frames,
+            bounded_finished_at: None,
             screenshot: None,
             samples_ms: VecDeque::with_capacity(240),
             exercise: false,
@@ -154,9 +185,23 @@ impl Editor {
             hair_motion_smoke_detail: None,
             panels: workspace::Panels::default(),
             timings: workspace::Timings::default(),
+            profile: Default::default(),
+            scene_generation: 1,
+            primary_counts: Default::default(),
+            primary_key: None,
+            primary_stale: false,
+            pause_cache_smoke: None,
+            primary_smoke_hash: 0,
+            secondary_counts: Default::default(),
             render_options: Default::default(),
             capture_reports: Default::default(),
+            capture_receipt: Default::default(),
         };
+        editor.body_editor.reset_binding(
+            editor.scene.asset,
+            &editor.scene.bound_profile_id,
+            editor.scene.body_shape(),
+        );
         editor.reset_camera();
         editor.log(
             false,
@@ -224,50 +269,151 @@ impl Editor {
         }) {
             Ok(s) => {
                 self.scene = s;
+                self.scene_generation += 1;
+                self.timings.gpu_ms = None;
+                self.timings.gpu_sample_frame = None;
+                self.timings.gpu_sample_scene = None;
+                self.body_editor.reset_binding(
+                    self.scene.asset,
+                    &self.scene.bound_profile_id,
+                    self.scene.body_shape(),
+                );
                 self.tool_ui = Default::default();
                 self.acceleration = [0.; 3];
-                self.carry = 0.;
+                self.restart_playback_clock();
                 self.log(false, "Scene reset".into());
             }
             Err(e) => self.log(true, format!("Scene reset failed: {e}")),
         }
     }
+    pub(crate) fn discard_clock_carry(&mut self) {
+        self.discarded_on_pause_s += self.carry;
+        self.carry = 0.;
+    }
+
+    fn restart_playback_clock(&mut self) {
+        self.discard_clock_carry();
+        self.resumed_at = self.running.then(Instant::now);
+    }
+
+    fn set_playback_running(&mut self, running: bool) {
+        if self.running != running {
+            self.running = running;
+            self.restart_playback_clock();
+        }
+    }
+
+    fn clock_json(&self) -> serde_json::Value {
+        serde_json::json!({"fixed_step_s":clock::DT,"completed_ticks":self.completed_ticks,
+           "wet_ticks":self.wet_ticks,"wet_elapsed_s":self.render_options.wet.elapsed_s,
+           "dropped_sim_time_s":self.dropped_sim_s,"discarded_on_pause_s":self.discarded_on_pause_s,
+           "last_queue":self.step_report.json()})
+    }
+
+    fn tick_scene(&mut self) -> RenderResult<()> {
+        // Source-pose exercises intentionally issue no-op ticks. Do not count
+        // them as elapsed time or advance material/guide clocks.
+        if self.scene.retarget {
+            self.scene.tick()?;
+            self.completed_ticks += 1;
+            let wet = &mut self.render_options.wet;
+            let enabled = wet.load > 0.;
+            self.wet_ticks += u64::from(enabled);
+            wet.elapsed_s = self.effect_clock.tick(wet.elapsed_s, enabled);
+        }
+        Ok(())
+    }
+
     fn step(&mut self, dt: f64, ctx: &egui::Context) -> RenderResult<()> {
         let sim_start = Instant::now();
-        if self.running {
-            self.carry = (self.carry + dt.min(0.1) * f64::from(self.speed)).min(8. / 120.);
-            while self.carry >= 1. / 120. {
-                self.advance_tick()?;
-                self.carry -= 1. / 120.;
+        let resumed = self.resumed_at.take().map(|t| t.elapsed().as_secs_f64());
+        let dt = if self.clock_smoke {
+            dt
+        } else {
+            clock::active_dt(dt, resumed)
+        };
+        let mut error = None;
+        self.step_report = if self.running {
+            let plan = clock::StepPlan::new(dt, f64::from(self.speed), self.carry, 8)?;
+            let mut completed = 0;
+            for _ in 0..plan.scheduled {
+                match self.advance_tick() {
+                    Ok(()) => completed += 1,
+                    Err(e) => {
+                        self.running = false;
+                        error = Some(e);
+                        break;
+                    }
+                }
                 if !self.running {
-                    self.carry = 0.;
                     break;
                 }
             }
-        }
+            plan.finish(completed, self.running && error.is_none(), error.is_some())
+        } else {
+            clock::StepReport::idle(self.carry)
+        };
+        self.carry = self.step_report.carry_after_s;
+        self.dropped_sim_s += self.step_report.dropped_s;
         self.timings.sim_ms = sim_start.elapsed().as_secs_f64() * 1000.;
-        let visual_start = Instant::now();
-        self.scene.update_visual()?;
-        self.timings.visual_ms = visual_start.elapsed().as_secs_f64() * 1000.;
-        let submit_start = Instant::now();
-        if self.running && self.render_options.wet.load > 0. {
-            self.render_options.wet.elapsed_s =
-                (self.render_options.wet.elapsed_s + dt.min(0.1) as f32 * self.speed).min(86400.);
+        if let Some(e) = error {
+            return Err(e);
         }
         self.sync_camera_mode();
         let cam = self.camera.pose.camera();
-        self.rendered_camera = cam;
-        self.scene.draw_camera(cam, self.render_options)?;
-        self.timings.submit_ms = submit_start.elapsed().as_secs_f64() * 1000.;
-        let read_start = Instant::now();
-        let capture = self.scene.renderer().capture()?;
-        self.timings.read_ms = read_start.elapsed().as_secs_f64() * 1000.;
-        if self.frames.is_multiple_of(60) {
-            self.timings.gpu_ms = self.scene.renderer().pass_ms()?;
+        let key = pause_cache::PrimaryKey::new(self);
+        // Mounted contact currently exposes direct mutable parameters. Always
+        // draw it while active rather than risk a stale field on a paused pose.
+        let instrument_active = self.contact_tool() != rabbit_lab::model_contact::ContactTool::None;
+        let primary_hit = !self.running
+            && !instrument_active
+            && self.texture.is_some()
+            && self.primary_key == Some(key)
+            && !self.primary_stale;
+        if primary_hit {
+            self.primary_counts.cache_hits += 1;
+            self.timings.visual_ms = 0.;
+            self.timings.submit_ms = 0.;
+            self.timings.read_ms = 0.;
+            self.timings.transfer_ms = 0.;
+            self.timings.query_ms = 0.;
+        } else {
+            self.primary_key = None;
+            self.primary_stale = true;
+            let visual_start = Instant::now();
+            self.scene.update_visual()?;
+            self.timings.visual_ms = visual_start.elapsed().as_secs_f64() * 1000.;
+            let submit_start = Instant::now();
+            self.scene.draw_camera(cam, self.render_options)?;
+            self.primary_counts.draws += 1;
+            self.timings.submit_ms = submit_start.elapsed().as_secs_f64() * 1000.;
+            let read_start = Instant::now();
+            let capture = self.scene.renderer().capture()?;
+            self.primary_counts.captures += 1;
+            self.primary_counts.rgba_bytes += capture.rgba.len() as u64;
+            self.timings.read_ms = read_start.elapsed().as_secs_f64() * 1000.;
+            self.timings.query_ms = 0.;
+            if self.frames.is_multiple_of(60) {
+                let query_start = Instant::now();
+                self.timings.gpu_ms = self.scene.renderer().pass_ms()?;
+                self.timings.gpu_sample_frame = Some(self.frames + 1);
+                self.timings.gpu_sample_scene = Some(self.scene_generation);
+                self.timings.query_ms = query_start.elapsed().as_secs_f64() * 1000.;
+            }
+            let transfer_start = Instant::now();
+            if self.pause_cache_smoke.is_some() {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                capture.rgba.hash(&mut h);
+                self.primary_smoke_hash = h.finish();
+            }
+            upload_preview(ctx, &mut self.texture, "engine-preview", capture);
+            self.primary_counts.uploads += 1;
+            self.timings.transfer_ms = transfer_start.elapsed().as_secs_f64() * 1000.;
+            self.rendered_camera = cam;
+            self.primary_key = Some(key);
+            self.primary_stale = false;
         }
-        let transfer_start = Instant::now();
-        upload_preview(ctx, &mut self.texture, "engine-preview", capture);
-        self.timings.transfer_ms = transfer_start.elapsed().as_secs_f64() * 1000.;
         if self.compare {
             let start = Instant::now();
             if !view_modes::available(
@@ -287,12 +433,12 @@ impl Editor {
                     reference.head_view = self.scene.head_view;
                     reference.set_floor_visible(self.scene.floor_visible())?;
                     reference.draw_camera(cam, self.render_options)?;
-                    upload_preview(
-                        ctx,
-                        &mut self.compare_texture,
-                        "engine-compare",
-                        reference.renderer().capture()?,
-                    );
+                    self.secondary_counts.draws += 1;
+                    let capture = reference.renderer().capture()?;
+                    self.secondary_counts.captures += 1;
+                    self.secondary_counts.rgba_bytes += capture.rgba.len() as u64;
+                    upload_preview(ctx, &mut self.compare_texture, "engine-compare", capture);
+                    self.secondary_counts.uploads += 1;
                     self.body_editor.reference_key = Some(key);
                 }
             } else {
@@ -303,21 +449,24 @@ impl Editor {
                         ..self.render_options
                     },
                 )?;
-                upload_preview(
-                    ctx,
-                    &mut self.compare_texture,
-                    "engine-compare",
-                    self.scene.renderer().capture()?,
-                );
+                self.secondary_counts.draws += 1;
+                let capture = self.scene.renderer().capture()?;
+                self.secondary_counts.captures += 1;
+                self.secondary_counts.rgba_bytes += capture.rgba.len() as u64;
+                upload_preview(ctx, &mut self.compare_texture, "engine-compare", capture);
+                self.secondary_counts.uploads += 1;
             }
             self.compare_ms = start.elapsed().as_secs_f64() * 1000.;
-        } else if self.compare_texture.is_some() {
+        } else {
             self.compare_texture = None;
             self.compare_ms = 0.;
         }
         Ok(())
     }
     fn advance_tick(&mut self) -> RenderResult<()> {
+        if !self.scene.retarget {
+            return Err("Cannot advance a frozen source pose; activate retarget first".into());
+        }
         if let Some(cmd) = self.lab.command() {
             self.scene.p.external_accel_m_s2 = cmd.accel;
             self.scene.p.motion = cmd.motion;
@@ -331,7 +480,7 @@ impl Editor {
                 .target;
             self.scene.rig_mut().set_zone_load(target, cmd.load)?;
             let start = Instant::now();
-            self.scene.tick()?;
+            self.tick_scene()?;
             let solver_ms = start.elapsed().as_secs_f64() * 1000.;
             let m = self.scene.rig().body_metrics();
             if let Some(trial) = &mut self.lab.trial {
@@ -349,9 +498,73 @@ impl Editor {
             }
             Ok(())
         } else {
-            self.scene.tick()
+            self.tick_scene()
         }
     }
+    fn clock_smoke_dt(&mut self, real_dt: f64) -> f64 {
+        if !self.clock_smoke {
+            return real_dt;
+        }
+        match self.frames {
+            0 => 0.1,
+            1 => {
+                self.toggle_play();
+                0.25
+            }
+            2 => {
+                self.single_step();
+                0.25
+            }
+            3 => {
+                self.toggle_play();
+                1. / 60.
+            }
+            4 => {
+                self.speed = 2.;
+                0.1
+            }
+            5 => {
+                self.render_options.wet.load = 0.;
+                clock::DT
+            }
+            6 => {
+                self.toggle_play();
+                self.speed = 1.;
+                self.render_options.wet.load = 0.6;
+                0.1
+            }
+            _ => 0.,
+        }
+    }
+
+    fn verify_clock_smoke(&self) {
+        if !self.clock_smoke {
+            return;
+        }
+        let expected = match self.frames {
+            0 => 8,
+            1 => 8,
+            2 => 9,
+            3 => 11,
+            4 => 19,
+            _ => 21,
+        };
+        assert_eq!(self.completed_ticks, expected, "completed scene ticks");
+        let wet_expected = expected.min(19);
+        assert_eq!(self.wet_ticks, wet_expected);
+        assert!(
+            (f64::from(self.render_options.wet.elapsed_s) - wet_expected as f64 * clock::DT).abs()
+                < 1e-6
+        );
+        if self.frames == 6 {
+            assert!(self.dropped_sim_s > 0.16);
+            println!(
+                "clock_workflows=pass cap pause single_step resume speed2 wet_disabled {}",
+                self.clock_json()
+            );
+        }
+    }
+
     fn cancel_lab(&mut self) {
         if self.lab.active() {
             if let Some(t) = &self.lab.trial {
@@ -377,7 +590,7 @@ impl Editor {
             4 => {
                 self.running = false;
                 self.scene.p.motion = BodyMotion::Stand;
-                self.scene.tick()?;
+                self.tick_scene()?;
             }
             5 => {
                 self.acceleration = [0., 2., 4.];
@@ -385,7 +598,7 @@ impl Editor {
                 self.scene
                     .rig_mut()
                     .set_base_acceleration_m_s2(self.acceleration)?;
-                self.scene.tick()?;
+                self.tick_scene()?;
                 if self.scene.rig().body_metrics().external_acceleration_m_s2 != self.acceleration {
                     return Err("acceleration not applied".into());
                 }
@@ -399,7 +612,7 @@ impl Editor {
             6 => {
                 self.scene.set_equipment(BodyEquipment::Cloth)?;
                 for _ in 0..8 {
-                    self.scene.tick()?;
+                    self.tick_scene()?;
                 }
                 if self.scene.rig().equipment() != BodyEquipment::Cloth {
                     return Err("equipment not applied".into());
@@ -465,7 +678,7 @@ impl Editor {
                 self.acceleration = [12., 0., 0.];
                 self.scene.p.motion = BodyMotion::Stand;
                 for _ in 0..24 {
-                    self.scene.tick()?;
+                    self.tick_scene()?;
                 }
                 self.scene.update_visual()?;
                 let stats = self
@@ -587,6 +800,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut frames = None;
     let mut body_smoke = false;
+    let mut clock_smoke = false;
+    let mut pause_cache_smoke = false;
     let mut camera_smoke = false;
     let mut tool_smoke = None;
     let mut tool_macro = false;
@@ -642,6 +857,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--ui-smoke" => ux_smoke = true,
             "--body-smoke" => body_smoke = true,
+            "--clock-smoke" => clock_smoke = true,
+            "--pause-cache-smoke" => pause_cache_smoke = true,
             "--camera-smoke" => camera_smoke = true,
             "--tool-macro" => tool_macro = true,
             "--tool-smoke" => {
@@ -773,7 +990,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => {
                         return Err(
                             "gait-style must be legacy, pendular or reference-calibrated".into(),
-                        )
+                        );
                     }
                 }
             }
@@ -798,7 +1015,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ => {
                     return Err(
                         "physics-preset must be pulse,step,walk,jump,pressure,indenter".into(),
-                    )
+                    );
                 }
             }),
             "--physics-axis" => {
@@ -834,7 +1051,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => {
                         return Err(
                             "asset must be local_sample, cc0, local_asset, local_asset-neutral or anatomy".into(),
-                        )
+                        );
                     }
                 };
             }
@@ -1034,16 +1251,67 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         frames = Some(frames.unwrap_or(200));
     }
     if body_smoke {
+        if let Err(reason) = asset.body_shape_support() {
+            return Err(format!("--body-smoke is unavailable for {}: {reason}. Use --asset local_asset or --asset local_asset-neutral with a prepared local model.", asset.label()).into());
+        }
         if frames.is_some_and(|f| f < 90) {
             return Err("body-smoke requires 90 frames".into());
         }
         frames = Some(frames.unwrap_or(120));
     }
     if ux_smoke {
+        if asset != Asset::Cc0 {
+            return Err("--ui-smoke uses the public CC0 fixture; use --asset cc0".into());
+        }
         if frames.is_some_and(|n| n < 180) {
             return Err("UI smoke needs at least 180 frames".into());
         }
         frames = Some(frames.unwrap_or(190));
+    }
+    if clock_smoke {
+        if asset != Asset::Cc0
+            || exercise
+            || ux_smoke
+            || camera_smoke
+            || body_smoke
+            || tool_smoke.is_some()
+            || physics_smoke
+            || sweep_smoke
+            || measured_smoke
+            || c2_smoke
+            || cloth_smoke
+        {
+            return Err(
+                "--clock-smoke is a separate CC0-only deterministic scenario; use --asset cc0"
+                    .into(),
+            );
+        }
+        if frames.is_some_and(|n| n < 9) {
+            return Err("--clock-smoke requires at least 9 frames".into());
+        }
+        frames = Some(frames.unwrap_or(12));
+        wet_load = 0.6;
+    }
+    if pause_cache_smoke
+        && (asset != Asset::Cc0
+            || frames.is_some()
+            || clock_smoke
+            || exercise
+            || ux_smoke
+            || camera_smoke
+            || body_smoke
+            || tool_smoke.is_some()
+            || physics_smoke
+            || sweep_smoke
+            || measured_smoke
+            || c2_smoke
+            || cloth_smoke
+            || compare)
+    {
+        return Err(
+            "--pause-cache-smoke requires --asset cc0 and no other bounded scenario/--frames"
+                .into(),
+        );
     }
     let mut editor = Editor::new(
         frames,
@@ -1053,7 +1321,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         strict_asset,
     )
     .map_err(|e| e.to_string())?;
+    editor.clock_smoke = clock_smoke;
+    if pause_cache_smoke {
+        editor.pause_cache_smoke = Some(Default::default());
+        editor.activate_retarget();
+        editor.scene.p.motion = BodyMotion::Stand;
+        editor.set_playback_running(false);
+    }
     editor.ux_smoke = ux_smoke;
+    if ux_smoke {
+        editor.set_playback_running(false);
+    }
     editor.body_smoke = body_smoke;
     editor.camera_smoke = camera_smoke;
     if camera_smoke {
@@ -1086,6 +1364,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if portrait && editor.scene.asset.is_local() {
         editor.scene.head_view = true;
     }
+    let capture_receipt = capture::CaptureReceipt::new(screenshot.clone());
+    editor.capture_receipt = capture_receipt.clone();
     editor.screenshot = screenshot;
     editor.exercise = exercise;
     editor.hair_smoke = hair_smoke;
@@ -1136,5 +1416,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(Box::new(editor))
         }),
     )?;
+    capture_receipt.verify()?;
     Ok(())
 }
