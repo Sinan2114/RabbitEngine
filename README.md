@@ -12,7 +12,13 @@ RabbitEngine is an early, working prototype built around a simple idea: renderin
 
 I am developing RabbitEngine as a solo developer. Building a renderer, a character simulation system, physics tools and an editor alone is difficult. I would love to work with people interested in Rust, computer graphics, numerical simulation, GPU programming, tooling, or simply testing and improving the project.
 
-**You don't need to be an expert to contribute.** Reproducible bug reports, small regression tests, documentation and visual comparisons are valuable. If you have an idea, [open an issue](https://github.com/fasster1912/RabbitEngine/issues/new/choose); if you have a fix, [open a pull request](https://github.com/fasster1912/RabbitEngine/pulls).
+**Every part of RabbitEngine is open to improvement.** You are welcome to work on any crate, shader, solver, import pipeline, editor feature, benchmark, test, or piece of documentation, even if it is not on the roadmap. There is no need to wait for an assigned issue or ask permission to make a focused fix.
+
+Whether you are writing your first Rust contribution or have years of graphics and physics experience, there is room here for you. Small fixes, new methods, better algorithms, performance work, honest comparisons and ambitious architectural proposals are all welcome. If you can show that a change makes the engine better, I want to hear about it.
+
+- [Browse open issues](https://github.com/fasster1912/RabbitEngine/issues) for opportunities, or start with any problem you discover.
+- [Propose an improvement](https://github.com/fasster1912/RabbitEngine/issues/new/choose). For a larger redesign, discuss trade-offs and a validation plan before investing heavily.
+- [Open a pull request](https://github.com/fasster1912/RabbitEngine/pulls) with a reproducible fix, test, visual comparison or measurable improvement.
 
 ## What is already working
 
@@ -116,7 +122,7 @@ The source candidate passed **149 tests**, with no failures and three intentiona
 
 If you report performance, please include hardware/driver, resolution, LOD, active solver and renderer settings, measured duration and p95/worst frame time. Distinguish headless synchronization from native window presentation.
 
-## What I want to improve next
+## Open opportunities across the engine
 
 | Area | High-value contributions |
 | --- | --- |
@@ -126,7 +132,7 @@ If you report performance, please include hardware/driver, resolution, LOD, acti
 | **Performance** | GPU/CPU profiling, data-oriented transfer, deterministic solver scheduling and honest benchmark results. |
 | **Tools** | Better error states, debug overlays, camera/viewport workflows, clean CI and portable builds. |
 
-If you're looking for a small first contribution, start with the [roadmap](ROADMAP.md) and [contribution guide](CONTRIBUTING.md). See the [community conduct](CODE_OF_CONDUCT.md) guidelines. Please use public neutral or synthetic test assets in issues and pull requests.
+These areas are examples, not boundaries. Improvements outside the list are equally welcome when they provide a clear benefit. See the [roadmap](ROADMAP.md), [contribution guide](CONTRIBUTING.md) and [community conduct](CODE_OF_CONDUCT.md) guidelines. Please use redistributable public or synthetic test assets in issues and pull requests, with provenance for any new third-party materials.
 
 ## License
 
