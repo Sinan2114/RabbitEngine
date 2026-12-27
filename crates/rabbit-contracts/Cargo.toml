@@ -1,0 +1,5 @@
+[package]
+license.workspace = true
+name = "rabbit-contracts"
+version.workspace = true
+edition.workspace = true

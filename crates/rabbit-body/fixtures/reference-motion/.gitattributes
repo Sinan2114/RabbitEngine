@@ -1,0 +1,2 @@
+# Preserve pinned byte identity (including upstream line endings).
+adult_reference_bands_101.csv -text

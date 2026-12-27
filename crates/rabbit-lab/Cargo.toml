@@ -1,0 +1,14 @@
+[package]
+license.workspace = true
+name = "rabbit-lab"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+rabbit-render = { path = "../rabbit-render" }
+rabbit-body = { path = "../rabbit-body" }
+rabbit-contracts = { path = "../rabbit-contracts" }
+serde_json = "=1.0.157"
+winit = "=0.30.13"
+glam = "=0.27.0"
+rabbit-cloth = { path = "../rabbit-cloth" }

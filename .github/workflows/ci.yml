@@ -1,0 +1,41 @@
+name: Rust checks
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  windows-rust:
+    runs-on: windows-latest
+    steps:
+      # Official actions/checkout v4.2.2, verified release commit.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
+          rustup override set 1.97.1
+          rustc --version
+          cargo --version
+      - name: Locked dependencies
+        run: cargo fetch --locked
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Strict lint
+        run: cargo clippy --offline --locked --workspace --all-targets -- -D warnings
+      - name: Numerical and shader tests
+        run: cargo test --offline --locked --workspace --release
+      - name: Studio fixture calibration
+        run: python scripts/verify-studio-calibration.py
+      - name: Public native binaries compile
+        run: cargo build --offline --locked --release -p rabbit-lab -p rabbit-editor
+      - name: CPU and CLI smoke
+        shell: pwsh
+        run: |
+          cargo run --offline --locked --release -p rabbit-body -- hold 90 1 close
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\target\release\rabbit-lab.exe --help
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      # Hardware-backed GPU/GUI validation is separate. GitHub-hosted CI is not evidence of RTX performance.

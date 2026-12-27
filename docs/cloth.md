@@ -1,0 +1,7 @@
+# Cloth core (public technical overview)
+
+`rabbit-cloth` is an asset- and renderer-independent fixed-step XPBD experiment. The latest shell core adds independent in-plane strain/shear and signed hinge constraints, smoothly graded attachment leashes and separate local contact planes. Unit tests cover finite differences, seams, pins, moving colliders, damping, signed hinge behavior and bounded strain. The public source keeps the solver and numerical test fixtures, not fitted private garment packets or reconstructive mesh data. A generic public mesh/garment adapter is a contribution target.
+
+The existing private adapter maps a coarser primary-fabric lattice to fine render geometry and optionally performs independent parallel transfer. The code survives in a disabled generic adapter for future engineering review, but local packets, generation scripts, empirical local benchmark states and screenshots are excluded. This does not claim global continuous collision detection (CCD), self-collision correctness, measured textile calibration, or a full garment stack. Do not equate synthetic stress tests or solver timing with animated native FPS.
+
+Run `cargo test --locked -p rabbit-cloth --release` using just the public source and dependencies. Contributors should compare equal rest geometry, timestep, anchor settings, collision residuals and strain distributions; provide paired neutral renders where applicable.

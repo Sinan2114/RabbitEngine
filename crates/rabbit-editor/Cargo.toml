@@ -1,0 +1,16 @@
+[package]
+license.workspace = true
+name = "rabbit-editor"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+eframe = { version = "=0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+rabbit-lab = { path = "../rabbit-lab" }
+rabbit-body = { path = "../rabbit-body" }
+rabbit-contracts = { path = "../rabbit-contracts" }
+rabbit-render = { path = "../rabbit-render" }
+
+
+serde_json = "=1.0.157"
+

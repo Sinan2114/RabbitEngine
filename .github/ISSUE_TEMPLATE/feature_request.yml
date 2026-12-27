@@ -1,0 +1,19 @@
+name: Feature or research proposal
+description: Propose a focused, testable change.
+title: "[Proposal]: "
+body:
+  - type: textarea
+    attributes:
+      label: Problem and proposed approach
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Acceptance criteria
+      description: Tests, numerical evidence, hardware/visual checks and known limits.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Sources and license
+      description: Primary references and licensing if adding code or data.

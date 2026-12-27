@@ -1,0 +1,26 @@
+name: Bug report
+description: Reproduce an engine problem using public fixtures.
+title: "[Bug]: "
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Actual and expected behavior
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Minimal reproduction
+      description: Exact command or neutral fixture, settings, steps and error. No private data.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Environment and metrics
+      description: OS, Rust version, GPU/backend, resolution, LOD and p95 if relevant.
+  - type: checkboxes
+    attributes:
+      label: Privacy and reproducibility
+      options:
+        - label: I have removed private model files, personal imagery, credentials and local identifiers.
+          required: true

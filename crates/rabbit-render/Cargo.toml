@@ -1,0 +1,16 @@
+[package]
+license.workspace = true
+name = "rabbit-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rabbit-contracts = { path = "../rabbit-contracts" }
+wgpu = "=0.20.1"
+bytemuck = { version = "=1.25.2", features = ["derive"] }
+pollster = "=0.3.0"
+glam = "=0.27.0"
+png = "=0.17.16"
+
+[dev-dependencies]
+naga = { version = "=0.20.0", features = ["wgsl-in"] }

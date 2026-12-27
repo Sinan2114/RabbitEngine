@@ -1,0 +1,903 @@
+{
+  "schema_version": 1,
+  "units": "SI_m_kg_s_rad",
+  "coordinate_system": "RH_Y_UP_Z_FRONT_X_LEFT",
+  "id": "reference-adult-v1-coupled",
+  "body": {
+    "height_m": 1.68,
+    "mass_kg": 64
+  },
+  "joint_order": [
+    "Pelvis",
+    "Lumbar",
+    "Chest",
+    "Neck",
+    "Head",
+    "LeftShoulder",
+    "LeftElbow",
+    "LeftWrist",
+    "LeftHand",
+    "RightShoulder",
+    "RightElbow",
+    "RightWrist",
+    "RightHand",
+    "LeftHip",
+    "LeftKnee",
+    "LeftAnkle",
+    "LeftToe",
+    "RightHip",
+    "RightKnee",
+    "RightAnkle",
+    "RightToe"
+  ],
+  "rest_joints_m": [
+    [
+      0,
+      0.895,
+      0
+    ],
+    [
+      0,
+      1.045,
+      0
+    ],
+    [
+      0,
+      1.255,
+      0
+    ],
+    [
+      0,
+      1.425,
+      0
+    ],
+    [
+      0,
+      1.53,
+      0
+    ],
+    [
+      0.174,
+      1.365,
+      0
+    ],
+    [
+      0.206085,
+      1.0879064557765958,
+      0.005542609918831738
+    ],
+    [
+      0.214695,
+      0.8460291934256554,
+      0.0495569014343649
+    ],
+    [
+      0.22012,
+      0.6936268533264857,
+      0.07728948348683498
+    ],
+    [
+      -0.174,
+      1.365,
+      0
+    ],
+    [
+      -0.206085,
+      1.0879064557765958,
+      0.005542609918831738
+    ],
+    [
+      -0.214695,
+      0.8460291934256554,
+      0.0495569014343649
+    ],
+    [
+      -0.22012,
+      0.6936268533264857,
+      0.07728948348683498
+    ],
+    [
+      0.103,
+      0.895,
+      0
+    ],
+    [
+      0.103,
+      0.47950000000000004,
+      0.04564811058521476
+    ],
+    [
+      0.103,
+      0.064,
+      0
+    ],
+    [
+      0.103,
+      0.04,
+      0.143
+    ],
+    [
+      -0.103,
+      0.895,
+      0
+    ],
+    [
+      -0.103,
+      0.47950000000000004,
+      0.04564811058521476
+    ],
+    [
+      -0.103,
+      0.064,
+      0
+    ],
+    [
+      -0.103,
+      0.04,
+      0.143
+    ]
+  ],
+  "segments": [
+    {
+      "a": "Pelvis",
+      "b": "Lumbar",
+      "length_m": 0.1499999999999999,
+      "mass_kg": 9.6,
+      "principal_inertia_kg_m2": [
+        0.027525599999999966,
+        0.019051199999999973,
+        0.027525599999999966
+      ],
+      "x_reference_world": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "a": "Lumbar",
+      "b": "Chest",
+      "length_m": 0.20999999999999996,
+      "mass_kg": 10.88,
+      "principal_inertia_kg_m2": [
+        0.06114353279999998,
+        0.04231906559999999,
+        0.06114353279999998
+      ],
+      "x_reference_world": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "a": "Chest",
+      "b": "Neck",
+      "length_m": 0.17000000000000015,
+      "mass_kg": 8.32,
+      "principal_inertia_kg_m2": [
+        0.030641090133333385,
+        0.02120751360000004,
+        0.030641090133333385
+      ],
+      "x_reference_world": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "a": "Neck",
+      "b": "Head",
+      "length_m": 0.10499999999999998,
+      "mass_kg": 4.48,
+      "principal_inertia_kg_m2": [
+        0.006294187199999999,
+        0.004356374399999999,
+        0.006294187199999999
+      ],
+      "x_reference_world": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "a": "LeftShoulder",
+      "b": "LeftElbow",
+      "length_m": 0.27899999999999997,
+      "mass_kg": 1.6,
+      "principal_inertia_kg_m2": [
+        0.011624255999999998,
+        0.0024909119999999996,
+        0.011624255999999998
+      ],
+      "x_reference_world": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "a": "LeftElbow",
+      "b": "LeftWrist",
+      "length_m": 0.246,
+      "mass_kg": 0.896,
+      "principal_inertia_kg_m2": [
+        0.005060751360000001,
+        0.0010844467200000001,
+        0.005060751360000001
+      ],
+      "x_reference_world": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "a": "LeftWrist",
+      "b": "LeftHand",
+      "length_m": 0.15499999999999997,
+      "mass_kg": 0.384,
+      "principal_inertia_kg_m2": [
+        0.0008610559999999997,
+        0.00018451199999999998,
+        0.0008610559999999997
+      ],
+      "x_reference_world": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "a": "RightShoulder",
+      "b": "RightElbow",
+      "length_m": 0.27899999999999997,
+      "mass_kg": 1.6,
+      "principal_inertia_kg_m2": [
+        0.011624255999999998,
+        0.0024909119999999996,
+        0.011624255999999998
+      ],
+      "x_reference_world": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "a": "RightElbow",
+      "b": "RightWrist",
+      "length_m": 0.246,
+      "mass_kg": 0.896,
+      "principal_inertia_kg_m2": [
+        0.005060751360000001,
+        0.0010844467200000001,
+        0.005060751360000001
+      ],
+      "x_reference_world": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "a": "RightWrist",
+      "b": "RightHand",
+      "length_m": 0.15499999999999997,
+      "mass_kg": 0.384,
+      "principal_inertia_kg_m2": [
+        0.0008610559999999997,
+        0.00018451199999999998,
+        0.0008610559999999997
+      ],
+      "x_reference_world": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "a": "LeftHip",
+      "b": "LeftKnee",
+      "length_m": 0.418,
+      "mass_kg": 8.96,
+      "principal_inertia_kg_m2": [
+        0.14611585706666666,
+        0.03131054080000001,
+        0.14611585706666666
+      ],
+      "x_reference_world": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "a": "LeftKnee",
+      "b": "LeftAnkle",
+      "length_m": 0.41800000000000004,
+      "mass_kg": 2.752,
+      "principal_inertia_kg_m2": [
+        0.044878441813333336,
+        0.00961680896,
+        0.044878441813333336
+      ],
+      "x_reference_world": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "a": "LeftAnkle",
+      "b": "LeftToe",
+      "length_m": 0.145,
+      "mass_kg": 0.768,
+      "principal_inertia_kg_m2": [
+        0.001507072,
+        0.000322944,
+        0.001507072
+      ],
+      "x_reference_world": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "a": "RightHip",
+      "b": "RightKnee",
+      "length_m": 0.418,
+      "mass_kg": 8.96,
+      "principal_inertia_kg_m2": [
+        0.14611585706666666,
+        0.03131054080000001,
+        0.14611585706666666
+      ],
+      "x_reference_world": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "a": "RightKnee",
+      "b": "RightAnkle",
+      "length_m": 0.41800000000000004,
+      "mass_kg": 2.752,
+      "principal_inertia_kg_m2": [
+        0.044878441813333336,
+        0.00961680896,
+        0.044878441813333336
+      ],
+      "x_reference_world": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "a": "RightAnkle",
+      "b": "RightToe",
+      "length_m": 0.145,
+      "mass_kg": 0.768,
+      "principal_inertia_kg_m2": [
+        0.001507072,
+        0.000322944,
+        0.001507072
+      ],
+      "x_reference_world": [
+        1,
+        0,
+        0
+      ]
+    }
+  ],
+  "zones": [
+    {
+      "zone": "LeftChest",
+      "segment": 2,
+      "anchor_fraction": 0,
+      "offset_m": [
+        0.075,
+        0,
+        0.065
+      ],
+      "orientation_local": [
+        [
+          1,
+          0,
+          0
+        ],
+        [
+          0,
+          1,
+          0
+        ],
+        [
+          0,
+          0,
+          1
+        ]
+      ],
+      "frequency_axis_scale": [
+        1,
+        1,
+        1
+      ],
+      "params": {
+        "frequency_hz": 3.6,
+        "damping_ratio": 0.42,
+        "max_displacement_m": 0.02,
+        "effective_mass_kg": 0.45,
+        "support_sensitivity": 1
+      }
+    },
+    {
+      "zone": "RightChest",
+      "segment": 2,
+      "anchor_fraction": 0,
+      "offset_m": [
+        -0.075,
+        0,
+        0.065
+      ],
+      "orientation_local": [
+        [
+          1,
+          0,
+          0
+        ],
+        [
+          0,
+          1,
+          0
+        ],
+        [
+          0,
+          0,
+          1
+        ]
+      ],
+      "frequency_axis_scale": [
+        1,
+        1,
+        1
+      ],
+      "params": {
+        "frequency_hz": 3.6,
+        "damping_ratio": 0.42,
+        "max_displacement_m": 0.02,
+        "effective_mass_kg": 0.45,
+        "support_sensitivity": 1
+      }
+    },
+    {
+      "zone": "Abdomen",
+      "segment": 1,
+      "anchor_fraction": 0,
+      "offset_m": [
+        0,
+        0,
+        0
+      ],
+      "orientation_local": [
+        [
+          1,
+          0,
+          0
+        ],
+        [
+          0,
+          1,
+          0
+        ],
+        [
+          0,
+          0,
+          1
+        ]
+      ],
+      "frequency_axis_scale": [
+        1,
+        1,
+        1
+      ],
+      "params": {
+        "frequency_hz": 4.5,
+        "damping_ratio": 0.5,
+        "max_displacement_m": 0.012,
+        "effective_mass_kg": 1.1,
+        "support_sensitivity": 0.8
+      }
+    },
+    {
+      "zone": "LeftHip",
+      "segment": 0,
+      "anchor_fraction": 0,
+      "offset_m": [
+        0.09000000000000001,
+        -0.05,
+        -0.065
+      ],
+      "orientation_local": [
+        [
+          1,
+          0,
+          0
+        ],
+        [
+          0,
+          1,
+          0
+        ],
+        [
+          0,
+          0,
+          1
+        ]
+      ],
+      "frequency_axis_scale": [
+        1,
+        1,
+        1
+      ],
+      "params": {
+        "frequency_hz": 4.8,
+        "damping_ratio": 0.44,
+        "max_displacement_m": 0.016,
+        "effective_mass_kg": 0.8,
+        "support_sensitivity": 0.9
+      }
+    },
+    {
+      "zone": "RightHip",
+      "segment": 0,
+      "anchor_fraction": 0,
+      "offset_m": [
+        -0.09000000000000001,
+        -0.05,
+        -0.065
+      ],
+      "orientation_local": [
+        [
+          1,
+          0,
+          0
+        ],
+        [
+          0,
+          1,
+          0
+        ],
+        [
+          0,
+          0,
+          1
+        ]
+      ],
+      "frequency_axis_scale": [
+        1,
+        1,
+        1
+      ],
+      "params": {
+        "frequency_hz": 4.8,
+        "damping_ratio": 0.44,
+        "max_displacement_m": 0.016,
+        "effective_mass_kg": 0.8,
+        "support_sensitivity": 0.9
+      }
+    },
+    {
+      "zone": "LeftThigh",
+      "segment": 10,
+      "anchor_fraction": 0.45,
+      "offset_m": [
+        0,
+        0,
+        0
+      ],
+      "orientation_local": [
+        [
+          1,
+          0,
+          0
+        ],
+        [
+          0,
+          1,
+          0
+        ],
+        [
+          0,
+          0,
+          1
+        ]
+      ],
+      "frequency_axis_scale": [
+        1,
+        1,
+        1
+      ],
+      "params": {
+        "frequency_hz": 6.2,
+        "damping_ratio": 0.38,
+        "max_displacement_m": 0.012,
+        "effective_mass_kg": 1.2,
+        "support_sensitivity": 0.6
+      }
+    },
+    {
+      "zone": "RightThigh",
+      "segment": 13,
+      "anchor_fraction": 0.45,
+      "offset_m": [
+        0,
+        0,
+        0
+      ],
+      "orientation_local": [
+        [
+          1,
+          0,
+          0
+        ],
+        [
+          0,
+          1,
+          0
+        ],
+        [
+          0,
+          0,
+          1
+        ]
+      ],
+      "frequency_axis_scale": [
+        1,
+        1,
+        1
+      ],
+      "params": {
+        "frequency_hz": 6.2,
+        "damping_ratio": 0.38,
+        "max_displacement_m": 0.012,
+        "effective_mass_kg": 1.2,
+        "support_sensitivity": 0.6
+      }
+    },
+    {
+      "zone": "LeftCalf",
+      "segment": 11,
+      "anchor_fraction": 0.4,
+      "offset_m": [
+        0,
+        0,
+        0
+      ],
+      "orientation_local": [
+        [
+          1,
+          0,
+          0
+        ],
+        [
+          0,
+          1,
+          0
+        ],
+        [
+          0,
+          0,
+          1
+        ]
+      ],
+      "frequency_axis_scale": [
+        1,
+        1,
+        1
+      ],
+      "params": {
+        "frequency_hz": 7.1,
+        "damping_ratio": 0.42,
+        "max_displacement_m": 0.009,
+        "effective_mass_kg": 0.5,
+        "support_sensitivity": 0.4
+      }
+    },
+    {
+      "zone": "RightCalf",
+      "segment": 14,
+      "anchor_fraction": 0.4,
+      "offset_m": [
+        0,
+        0,
+        0
+      ],
+      "orientation_local": [
+        [
+          1,
+          0,
+          0
+        ],
+        [
+          0,
+          1,
+          0
+        ],
+        [
+          0,
+          0,
+          1
+        ]
+      ],
+      "frequency_axis_scale": [
+        1,
+        1,
+        1
+      ],
+      "params": {
+        "frequency_hz": 7.1,
+        "damping_ratio": 0.42,
+        "max_displacement_m": 0.009,
+        "effective_mass_kg": 0.5,
+        "support_sensitivity": 0.4
+      }
+    },
+    {
+      "zone": "LeftUpperArm",
+      "segment": 4,
+      "anchor_fraction": 0.48,
+      "offset_m": [
+        0,
+        0,
+        0
+      ],
+      "orientation_local": [
+        [
+          1,
+          0,
+          0
+        ],
+        [
+          0,
+          1,
+          0
+        ],
+        [
+          0,
+          0,
+          1
+        ]
+      ],
+      "frequency_axis_scale": [
+        1,
+        1,
+        1
+      ],
+      "params": {
+        "frequency_hz": 5.8,
+        "damping_ratio": 0.41,
+        "max_displacement_m": 0.01,
+        "effective_mass_kg": 0.35,
+        "support_sensitivity": 0.5
+      }
+    },
+    {
+      "zone": "RightUpperArm",
+      "segment": 7,
+      "anchor_fraction": 0.48,
+      "offset_m": [
+        0,
+        0,
+        0
+      ],
+      "orientation_local": [
+        [
+          1,
+          0,
+          0
+        ],
+        [
+          0,
+          1,
+          0
+        ],
+        [
+          0,
+          0,
+          1
+        ]
+      ],
+      "frequency_axis_scale": [
+        1,
+        1,
+        1
+      ],
+      "params": {
+        "frequency_hz": 5.8,
+        "damping_ratio": 0.41,
+        "max_displacement_m": 0.01,
+        "effective_mass_kg": 0.35,
+        "support_sensitivity": 0.5
+      }
+    }
+  ],
+  "couplings": [
+    {
+      "a": "LeftChest",
+      "b": "Abdomen",
+      "stiffness_n_m": 105,
+      "damping_n_s_m": 3
+    },
+    {
+      "a": "RightChest",
+      "b": "Abdomen",
+      "stiffness_n_m": 105,
+      "damping_n_s_m": 3
+    },
+    {
+      "a": "LeftChest",
+      "b": "RightChest",
+      "stiffness_n_m": 45,
+      "damping_n_s_m": 1.4
+    },
+    {
+      "a": "Abdomen",
+      "b": "LeftHip",
+      "stiffness_n_m": 95,
+      "damping_n_s_m": 3.4
+    },
+    {
+      "a": "Abdomen",
+      "b": "RightHip",
+      "stiffness_n_m": 95,
+      "damping_n_s_m": 3.4
+    },
+    {
+      "a": "LeftHip",
+      "b": "RightHip",
+      "stiffness_n_m": 65,
+      "damping_n_s_m": 2.2
+    },
+    {
+      "a": "LeftHip",
+      "b": "LeftThigh",
+      "stiffness_n_m": 135,
+      "damping_n_s_m": 4
+    },
+    {
+      "a": "RightHip",
+      "b": "RightThigh",
+      "stiffness_n_m": 135,
+      "damping_n_s_m": 4
+    },
+    {
+      "a": "LeftThigh",
+      "b": "LeftCalf",
+      "stiffness_n_m": 95,
+      "damping_n_s_m": 3
+    },
+    {
+      "a": "RightThigh",
+      "b": "RightCalf",
+      "stiffness_n_m": 95,
+      "damping_n_s_m": 3
+    },
+    {
+      "a": "LeftChest",
+      "b": "LeftUpperArm",
+      "stiffness_n_m": 45,
+      "damping_n_s_m": 1.6
+    },
+    {
+      "a": "RightChest",
+      "b": "RightUpperArm",
+      "stiffness_n_m": 45,
+      "damping_n_s_m": 1.6
+    }
+  ]
+}

@@ -1,0 +1,3 @@
+# Preserve published derived fixture byte identity.
+schreiber_angles_101.csv -text
+schreiber_vertical_grf_101.csv -text
