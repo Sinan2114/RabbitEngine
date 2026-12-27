@@ -2,7 +2,7 @@
 
 **Experimental real-time character engine in Rust + wgpu.**
 
-I'm building RabbitEngine to explore how far real-time character graphics and physics can go in a small, modular engine. The renderer and simulation run independently, so each can be studied, tested and improved on its own.
+I started RabbitEngine because I wanted to create my own character, inspired by Sakura Rabbit's work. I wanted realistic skin, hair, lighting and body physics that would run in real time. That idea grew into a small Rust engine with separate rendering and simulation modules.
 
 [![CI](https://github.com/fasster1912/RabbitEngine/actions/workflows/ci.yml/badge.svg)](https://github.com/fasster1912/RabbitEngine/actions/workflows/ci.yml) · [MIT License](LICENSE) · [Issues](https://github.com/fasster1912/RabbitEngine/issues) · [Contributing](CONTRIBUTING.md) · [Roadmap](ROADMAP.md)
 
