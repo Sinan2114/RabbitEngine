@@ -3,11 +3,13 @@ use super::{workspace::*, Editor};
 use crate::physics_lab::Preset;
 use eframe::egui::{self, RichText};
 
-const PAGES: [(u8, &str); 6] = [
+const PAGES: [(u8, &str); 8] = [
     (0, "Character"),
+    (6, "Rig"),
     (4, "Body Editor"),
     (1, "Tissue"),
     (2, "Materials"),
+    (7, "Cloth"),
     (3, "Experiments"),
     (5, "Contact"),
 ];
@@ -32,17 +34,27 @@ use Action::*;
 const COMMANDS: &[(&str, &str, Action)] = &[
     (
         "Character and motion",
-        "model source pose retarget stand walk jump speed select",
+        "model source pose retarget stand walk jump squat barbell IK lifting speed select",
         Page(0),
     ),
     (
+        "Source rig & IK",
+        "source bones joints FK IK pose offsets finger curl skeleton search hierarchy",
+        Page(6),
+    ),
+    (
+        "Cloth on current model",
+        "mounted knit fabric pull strain tear repair wetness XPBD self contact garment",
+        Page(7),
+    ),
+    (
         "Tissue properties",
-        "zone damping frequency displacement mass support solver",
+        "zone damping frequency displacement mass support solver pose correctives elbows knees joint shaping",
         Page(1),
     ),
     (
         "Surface and lighting",
-        "shadows material channel normals studio skin diffusion",
+        "shadows material channel normals studio skin diffusion regional skin detail wrinkles crease microdetail",
         Material(0),
     ),
     (
@@ -240,6 +252,17 @@ impl Editor {
                 self.single_step();
             }
             ui.menu_button("Tools", |ui| {
+                if ui.button("Cloth on current model").clicked() {
+                    self.route(Page(7), ui.ctx());
+                    ui.close();
+                }
+                if ui.button("Isolated knit fixture").clicked() {
+                    match crate::knit_ui::KnitPanel::new() {
+                        Ok(p) => self.knit_panel = Some(Box::new(p)),
+                        Err(e) => self.log(true, format!("Knit studio: {e}")),
+                    }
+                    ui.close();
+                }
                 for (title, a) in [
                     ("Elastic band on model", Band),
                     ("Tool probe on model", Probe),
@@ -310,12 +333,20 @@ impl Editor {
             ui.separator();
             let state = if self.running {
                 "Playing"
+            } else if self.cloth_ui.fabric_running {
+                "Fabric only"
             } else if self.scene.retarget {
                 "Paused"
             } else {
                 "Source pose"
             };
-            ui.label(RichText::new(state).color(if self.running { GOOD } else { MUTED }));
+            ui.label(
+                RichText::new(state).color(if self.running || self.cloth_ui.fabric_running {
+                    GOOD
+                } else {
+                    MUTED
+                }),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("{:.1} FPS   {:.1} ms", self.fps, self.frame_ms))
@@ -409,7 +440,17 @@ mod tests {
     use super::*;
     #[test]
     fn command_aliases_match_user_vocabulary() {
-        assert!(matches_query(COMMANDS[3].0, COMMANDS[3].1, "wetness film"));
-        assert!(!matches_query(COMMANDS[3].0, COMMANDS[3].1, "wetness rig"));
+        let water = COMMANDS
+            .iter()
+            .find(|r| matches!(r.2, Material(1)))
+            .unwrap();
+        assert!(matches_query(water.0, water.1, "wetness film"));
+        assert!(!matches_query(water.0, water.1, "wetness rig"));
+        for (page, query) in [(6, "source IK hierarchy"), (7, "mounted tear repair")] {
+            assert!(COMMANDS
+                .iter()
+                .any(|&(name, tags, action)| matches!(action,Page(i) if i==page)
+                    && matches_query(name, tags, query)));
+        }
     }
 }

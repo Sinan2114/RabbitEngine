@@ -137,7 +137,7 @@ impl ApplicationHandler for View {
                             self.lab.p.motion = match self.lab.p.motion {
                                 Motion::Stand => Motion::Walk,
                                 Motion::Walk => Motion::Jump,
-                                Motion::Jump => Motion::Stand,
+                                Motion::Jump | Motion::BarbellSquat => Motion::Stand,
                             }
                         }
                         KeyCode::KeyA => {

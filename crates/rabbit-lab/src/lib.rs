@@ -22,4 +22,6 @@ pub mod probe_protocol;
 
 pub mod model_contact;
 
+mod barbell_prop;
+mod joint_corrective;
 mod local_sample_hair;

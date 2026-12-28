@@ -178,11 +178,11 @@ impl ShadowPass {
             pipeline,
         }
     }
-    pub(super) fn draw(
+    pub(super) fn draw<'a>(
         &self,
         cmd: &mut wgpu::CommandEncoder,
         view_binding: &wgpu::BindGroup,
-        surfaces: &[(&BoundSurface, &SurfaceFrame)],
+        surfaces: impl Iterator<Item = (&'a BoundSurface, &'a SurfaceFrame, u32)>,
         timer: Option<&GpuTimer>,
     ) {
         let mut p = cmd.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -205,12 +205,16 @@ impl ShadowPass {
         });
         p.set_pipeline(&self.pipeline);
         p.set_bind_group(0, view_binding, &[]);
-        for (mesh, _) in surfaces {
+        for (mesh, _, instance) in surfaces {
             p.set_bind_group(1, &mesh.maps, &[]);
             p.set_vertex_buffer(0, mesh.positions.slice(..));
             p.set_vertex_buffer(1, mesh.uv.slice(..));
             p.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-            p.draw_indexed(0..mesh.topology.indices.len() as u32, 0, 0..1)
+            p.draw_indexed(
+                0..mesh.topology.indices.len() as u32,
+                0,
+                instance..instance + 1,
+            )
         }
     }
 }

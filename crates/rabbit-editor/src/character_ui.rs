@@ -92,12 +92,16 @@ pub(crate) struct ReferenceKey {
     micro_normal: bool,
     shadows: bool,
     wet: rabbit_render::WetSurface,
+    placement: crate::world_walk::Placement,
+    dimensions: (u32, u32),
 }
 impl ReferenceKey {
     pub(crate) fn new(
         pose: super::camera_rig::CameraPose,
         floor: bool,
         opt: rabbit_render::RenderOptions,
+        placement: crate::world_walk::Placement,
+        dimensions: (u32, u32),
     ) -> Self {
         Self {
             pose,
@@ -109,6 +113,8 @@ impl ReferenceKey {
             micro_normal: opt.micro_normal,
             shadows: opt.shadows,
             wet: opt.wet,
+            placement,
+            dimensions,
         }
     }
 }
@@ -249,6 +255,10 @@ impl Editor {
         p.motion = rabbit_body::BodyMotion::Stand;
         let result = Scene::new(self.scene.asset, p, false).and_then(|mut s| {
             s.set_hair(self.scene.hair_enabled())?;
+            s.set_pose_correctives_enabled(self.scene.pose_correctives_enabled())?;
+            s.set_regional_skin_detail_enabled(self.scene.regional_skin_detail_enabled())?;
+            s.set_skin_scattering_profile_enabled(self.scene.skin_scattering_profile_enabled())?;
+            s.set_directional_fabric_strength(self.scene.directional_fabric_strength())?;
             s.head_view = self.scene.head_view;
             Ok(s)
         });

@@ -2,7 +2,8 @@ use super::*;
 const POS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0=>Float32x3];
 const REF: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![2=>Float32x3];
 const NOR: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![1=>Float32x3];
-const MAT: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![3=>Float32x4,4=>Float32x4];
+const MAT: [wgpu::VertexAttribute; 4] =
+    wgpu::vertex_attr_array![3=>Float32x4,4=>Float32x4,6=>Float32x3,7=>Float32x4];
 const UV: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![5=>Float32x4];
 
 impl OffscreenRenderer {
@@ -82,6 +83,7 @@ impl OffscreenRenderer {
             "linear shading / sRGB encode",
             COLOR,
             wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::TEXTURE_BINDING,
         );
@@ -168,7 +170,7 @@ impl OffscreenRenderer {
                         attributes: &REF,
                     },
                     wgpu::VertexBufferLayout {
-                        array_stride: 32,
+                        array_stride: std::mem::size_of::<VertexMaterial>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &MAT,
                     },
@@ -233,6 +235,7 @@ impl OffscreenRenderer {
             default_maps,
             image,
             color_view,
+            retain_depth: false,
             depth_view,
             timer,
             width,
@@ -247,7 +250,9 @@ impl OffscreenRenderer {
     }
     pub fn bind(&self, topology: &SurfaceTopology) -> RenderResult<BoundSurface> {
         topology.validate()?;
-        if u64::from(topology.vertex_count) * 32 > self.device.limits().max_buffer_size {
+        if u64::from(topology.vertex_count) * std::mem::size_of::<VertexMaterial>() as u64
+            > self.device.limits().max_buffer_size
+        {
             return Err("mesh exceeds adapter buffer limit".into());
         }
         self.bind_materials(
@@ -298,7 +303,8 @@ impl OffscreenRenderer {
         }
         let bytes = u64::from(topology.vertex_count) * 12;
         if bytes > self.device.limits().max_buffer_size
-            || u64::from(topology.vertex_count) * 32 > self.device.limits().max_buffer_size
+            || u64::from(topology.vertex_count) * std::mem::size_of::<VertexMaterial>() as u64
+                > self.device.limits().max_buffer_size
             || topology.indices.len() as u64 * 4 > self.device.limits().max_buffer_size
         {
             return Err("mesh exceeds adapter buffer limit".into());
@@ -410,10 +416,38 @@ impl OffscreenRenderer {
         material: Dielectric,
         options: RenderOptions,
     ) -> RenderResult<()> {
+        self.draw_surfaces_placed(
+            surfaces,
+            None,
+            ScenePlacement::default(),
+            camera,
+            material,
+            options,
+        )
+    }
+
+    /// The actor mesh and all attached instruments share exactly one rigid
+    /// transform; stationary floor has a distinct instance index. No extra
+    /// CPU vertex arrays, uploads or simulation ticks are introduced.
+    pub fn draw_surfaces_placed(
+        &self,
+        surfaces: &[(&BoundSurface, &SurfaceFrame)],
+        ground: Option<(&BoundSurface, &SurfaceFrame)>,
+        placement: ScenePlacement,
+        camera: Camera,
+        material: Dielectric,
+        options: RenderOptions,
+    ) -> RenderResult<()> {
         if surfaces.is_empty() {
             return Err("no surfaces to draw".into());
         }
-        for (mesh, frame) in surfaces {
+        let actor_instance = u32::from(!placement.is_identity());
+        let draws = surfaces
+            .iter()
+            .copied()
+            .map(|(m, f)| (m, f, actor_instance))
+            .chain(ground.map(|(m, f)| (m, f, 2)));
+        for (mesh, frame, _) in draws.clone() {
             mesh.topology.validate_frame(frame)?;
         }
         let mut uniforms = camera.uniforms(self.width as f32 / self.height as f32, material)?;
@@ -422,6 +456,7 @@ impl OffscreenRenderer {
         } else {
             0.0
         };
+        uniforms.actor_placement = placement.uniform();
         uniforms.display = options.display.uniform()?;
         uniforms.wet = options.wet.uniform()?;
         uniforms.wet_spot = options.wet.spot;
@@ -437,7 +472,7 @@ impl OffscreenRenderer {
         );
         self.queue
             .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniforms));
-        for (mesh, frame) in surfaces {
+        for (mesh, frame, _) in draws.clone() {
             mesh.reference_init.call_once(|| {
                 self.queue
                     .write_buffer(&mesh.reference, 0, bytemuck::cast_slice(&frame.positions))
@@ -453,8 +488,12 @@ impl OffscreenRenderer {
                 label: Some("surface frame"),
             });
         if shadow_enabled {
-            self.shadow
-                .draw(&mut cmd, &self.view_binding, surfaces, self.timer.as_ref());
+            self.shadow.draw(
+                &mut cmd,
+                &self.view_binding,
+                draws.clone(),
+                self.timer.as_ref(),
+            );
         }
         {
             let timestamp_writes = if shadow_enabled {
@@ -492,7 +531,11 @@ impl OffscreenRenderer {
                     view: &self.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
+                        store: if self.retain_depth {
+                            wgpu::StoreOp::Store
+                        } else {
+                            wgpu::StoreOp::Discard
+                        },
                     }),
                     stencil_ops: None,
                 }),
@@ -503,7 +546,7 @@ impl OffscreenRenderer {
             pass.set_bind_group(0, &self.view_binding, &[]);
             pass.set_bind_group(2, &self.shadow.binding, &[]);
             pass.set_bind_group(3, &self.studio_binding, &[]);
-            for (mesh, _) in surfaces {
+            for (mesh, _, instance) in draws {
                 pass.set_bind_group(1, &mesh.maps, &[]);
                 pass.set_vertex_buffer(0, mesh.positions.slice(..));
                 pass.set_vertex_buffer(1, mesh.normals.slice(..));
@@ -511,7 +554,11 @@ impl OffscreenRenderer {
                 pass.set_vertex_buffer(3, mesh.palette.slice(..));
                 pass.set_vertex_buffer(4, mesh.uv.slice(..));
                 pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.topology.indices.len() as u32, 0, 0..1);
+                pass.draw_indexed(
+                    0..mesh.topology.indices.len() as u32,
+                    0,
+                    instance..instance + 1,
+                );
             }
         }
         self.skin
@@ -582,5 +629,78 @@ impl OffscreenRenderer {
             height: self.height,
             rgba,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn regional_mask_attribute_matches_static_palette_layout() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<VertexMaterial>(), 60);
+        assert_eq!(
+            MAT[0].offset as usize,
+            offset_of!(VertexMaterial, base_roughness)
+        );
+        assert_eq!(MAT[1].offset as usize, offset_of!(VertexMaterial, props));
+        assert_eq!(
+            MAT[2].offset as usize,
+            offset_of!(VertexMaterial, regional_skin)
+        );
+        assert_eq!(MAT[2].shader_location, 6);
+        assert_eq!(MAT[2].format, wgpu::VertexFormat::Float32x3);
+        assert_eq!(
+            MAT[3].offset as usize,
+            offset_of!(VertexMaterial, optical_quality)
+        );
+        assert_eq!(MAT[3].shader_location, 7);
+        assert_eq!(MAT[3].format, wgpu::VertexFormat::Float32x4);
+        let module = naga::front::wgsl::parse_str(include_str!("surface.wgsl")).unwrap();
+        let vs = module
+            .entry_points
+            .iter()
+            .find(|e| e.name == "vs_main")
+            .unwrap();
+        let optical = vs
+            .function
+            .arguments
+            .iter()
+            .find(|a| a.name.as_deref() == Some("optical_quality"))
+            .unwrap();
+        assert!(matches!(
+            optical.binding,
+            Some(naga::Binding::Location { location: 7, .. })
+        ));
+        assert!(matches!(
+            module.types[optical.ty].inner,
+            naga::TypeInner::Vector {
+                size: naga::VectorSize::Quad,
+                scalar: naga::Scalar {
+                    kind: naga::ScalarKind::Float,
+                    width: 4
+                }
+            }
+        ));
+        let regional = vs
+            .function
+            .arguments
+            .iter()
+            .find(|a| a.name.as_deref() == Some("regional_skin"))
+            .unwrap();
+        assert!(matches!(
+            regional.binding,
+            Some(naga::Binding::Location { location: 6, .. })
+        ));
+        assert!(matches!(
+            module.types[regional.ty].inner,
+            naga::TypeInner::Vector {
+                size: naga::VectorSize::Tri,
+                scalar: naga::Scalar {
+                    kind: naga::ScalarKind::Float,
+                    width: 4
+                }
+            }
+        ));
     }
 }

@@ -21,6 +21,7 @@ pub struct FullParams {
     pub skin_diffusion: bool,
     pub shadows: bool,
     pub diagnostic: bool,
+    pub pose_correctives: bool,
     pub external_accel_m_s2: [f64; 3],
 }
 impl Default for FullParams {
@@ -34,6 +35,7 @@ impl Default for FullParams {
             skin_diffusion: true,
             shadows: true,
             diagnostic: false,
+            pose_correctives: false,
             external_accel_m_s2: [0.; 3],
         }
     }
@@ -43,6 +45,7 @@ pub fn motion_name(m: BodyMotion) -> &'static str {
         BodyMotion::Stand => "stand",
         BodyMotion::Walk => "walk",
         BodyMotion::Jump => "jump",
+        BodyMotion::BarbellSquat => "squat",
     }
 }
 pub fn equipment_name(m: BodyEquipment) -> &'static str {
@@ -54,7 +57,7 @@ pub fn equipment_name(m: BodyEquipment) -> &'static str {
 }
 impl FullParams {
     pub fn json(&self) -> Value {
-        json!({"width":self.width,"height":self.height,"detail":if self.detail==Detail::Close{"close"}else{"far"},"motion":motion_name(self.motion),"equipment":equipment_name(self.equipment),"skin_diffusion":self.skin_diffusion,"shadows":self.shadows,"diagnostic":self.diagnostic,"external_accel_m_s2":self.external_accel_m_s2})
+        json!({"width":self.width,"height":self.height,"detail":if self.detail==Detail::Close{"close"}else{"far"},"motion":motion_name(self.motion),"equipment":equipment_name(self.equipment),"skin_diffusion":self.skin_diffusion,"shadows":self.shadows,"diagnostic":self.diagnostic,"pose_correctives":self.pose_correctives,"external_accel_m_s2":self.external_accel_m_s2})
     }
     pub fn update(&self, v: &Value) -> RenderResult<Self> {
         let mut p = self.clone();
@@ -84,6 +87,7 @@ impl FullParams {
                         Some("stand") => BodyMotion::Stand,
                         Some("walk") => BodyMotion::Walk,
                         Some("jump") => BodyMotion::Jump,
+                        Some("squat" | "barbell-squat") => BodyMotion::BarbellSquat,
                         _ => return Err("motion: stand, walk or jump".into()),
                     }
                 }
@@ -112,6 +116,9 @@ impl FullParams {
                     }
                     p.external_accel_m_s2 = a;
                 }
+                "pose_correctives" => {
+                    p.pose_correctives = v.as_bool().ok_or("pose_correctives: boolean")?
+                }
                 "diagnostic" => p.diagnostic = v.as_bool().ok_or("diagnostic: boolean")?,
                 "shadows" => p.shadows = v.as_bool().ok_or("shadows: boolean")?,
                 "skin_diffusion" => {
@@ -120,10 +127,16 @@ impl FullParams {
                 _ => return Err(format!("unknown parameter: {k}").into()),
             }
         }
+        if p.motion == BodyMotion::BarbellSquat && p.equipment == BodyEquipment::Armor {
+            return Err("squat unavailable for armor proxy".into());
+        }
+        if p.pose_correctives && p.equipment == BodyEquipment::Armor {
+            return Err("pose correctives unavailable on Armor proxy".into());
+        }
         Ok(p)
     }
     pub fn schema() -> Value {
-        json!({"width":{"type":"integer","minimum":64,"maximum":2160},"height":{"type":"integer","minimum":64,"maximum":2160},"detail":{"enum":["close","far"]},"motion":{"enum":["stand","walk","jump"]},"equipment":{"enum":["baseline","cloth","armor"]},"skin_diffusion":{"type":"boolean"},"shadows":{"type":"boolean"},"diagnostic":{"type":"boolean"},"external_accel_m_s2":{"type":"array","items":{"type":"number","minimum":-60,"maximum":60},"minItems":3,"maxItems":3}})
+        json!({"width":{"type":"integer","minimum":64,"maximum":2160},"height":{"type":"integer","minimum":64,"maximum":2160},"detail":{"enum":["close","far"]},"motion":{"enum":["stand","walk","jump","squat","barbell-squat"]},"equipment":{"enum":["baseline","cloth","armor"]},"skin_diffusion":{"type":"boolean"},"shadows":{"type":"boolean"},"diagnostic":{"type":"boolean"},"pose_correctives":{"type":"boolean","description":"Optional visual elbow/knee correction; body solver unchanged"},"external_accel_m_s2":{"type":"array","items":{"type":"number","minimum":-60,"maximum":60},"minItems":3,"maxItems":3}})
     }
 }
 pub fn rig(p: &FullParams) -> RenderResult<BodyRig> {
@@ -132,7 +145,7 @@ pub fn rig(p: &FullParams) -> RenderResult<BodyRig> {
 pub fn metrics(r: &BodyRig) -> Value {
     let m = r.body_metrics();
     json!({"anatomy_profile":{"id":r.anatomy().id,"schema_version":r.anatomy().schema_version,"height_m":r.anatomy().body.height_m,"mass_kg_assumed":r.anatomy().body.mass_kg,"segment_lengths_m":r.anatomy().segments.iter().map(|s|s.length_m).collect::<Vec<_>>()},"time_s":r.frame().time_s,"vertices":r.topology().vertex_count,"triangles":r.topology().indices.len()/3,"lod":r.topology().lod,
-       "equipment_mass_kg":m.equipment_mass_kg,"root_y_m":m.root_y_m,"floor_contact":m.floor_contact,"root_acceleration_m_s2":m.root_acceleration_m_s2,"external_acceleration_m_s2":m.external_acceleration_m_s2,"max_tissue_displacement_m":m.max_tissue_displacement_m,"tissue_energy_j":m.tissue_energy_j,"max_envelope_volume_error":m.max_envelope_volume_error,"envelope_volume_evaluated":m.envelope_volume_evaluated,"center_of_mass_m":m.center_of_mass_m,"center_of_mass_acceleration_m_s2":m.center_of_mass_acceleration_m_s2,"support_force_n":m.support_force_n,"contact_load_n":m.contact_load_n,"step_count":m.step_count,"walk_phase":m.walk_phase,"walk_frequency_hz":m.walk_frequency_hz,"tissues":m.tissues.iter().map(|t|json!({"displacement_m":t.displacement_m,"velocity_m_s":t.velocity_m_s,"limit_m":t.limit_m,"energy_j":t.energy_j})).collect::<Vec<_>>(),"joints_m":r.joints().as_slice()})
+       "barbell_squat":m.barbell_squat.map(crate::barbell_prop::metrics_json),"equipment_mass_kg":m.equipment_mass_kg,"root_y_m":m.root_y_m,"floor_contact":m.floor_contact,"root_acceleration_m_s2":m.root_acceleration_m_s2,"external_acceleration_m_s2":m.external_acceleration_m_s2,"max_tissue_displacement_m":m.max_tissue_displacement_m,"tissue_energy_j":m.tissue_energy_j,"max_envelope_volume_error":m.max_envelope_volume_error,"envelope_volume_evaluated":m.envelope_volume_evaluated,"center_of_mass_m":m.center_of_mass_m,"center_of_mass_acceleration_m_s2":m.center_of_mass_acceleration_m_s2,"support_force_n":m.support_force_n,"contact_load_n":m.contact_load_n,"step_count":m.step_count,"walk_phase":m.walk_phase,"walk_frequency_hz":m.walk_frequency_hz,"tissues":m.tissues.iter().map(|t|json!({"displacement_m":t.displacement_m,"velocity_m_s":t.velocity_m_s,"limit_m":t.limit_m,"energy_j":t.energy_j})).collect::<Vec<_>>(),"joints_m":r.joints().as_slice()})
 }
 pub fn camera(yaw: f32, zoom: f32) -> Camera {
     let (s, c) = yaw.sin_cos();
@@ -153,6 +166,9 @@ pub enum FullVisual {
 impl FullVisual {
     fn new(r: &BodyRig, p: &FullParams) -> RenderResult<Self> {
         if p.equipment == BodyEquipment::Armor {
+            if p.pose_correctives {
+                return Err("pose correctives unavailable on Armor proxy".into());
+            }
             Ok(Self::Proxy(KnightVisual::new(
                 r,
                 p.equipment,
@@ -160,9 +176,12 @@ impl FullVisual {
                 p.diagnostic,
             )?))
         } else {
-            Ok(Self::Human(Box::new(
-                crate::human_visual::HumanVisual::new(r, p.detail, p.diagnostic)?,
-            )))
+            let mut h = crate::human_visual::HumanVisual::new(r, p.detail, p.diagnostic)?;
+            if p.pose_correctives {
+                h.set_pose_correctives_enabled(true)?;
+                h.refresh(r)?;
+            }
+            Ok(Self::Human(Box::new(h)))
         }
     }
     fn topology(&self) -> &rabbit_contracts::SurfaceTopology {
@@ -202,6 +221,7 @@ pub struct FullLab {
     pub vis: FullVisual,
     pub mesh: BoundSurface,
     pub p: FullParams,
+    squat_bar: Option<crate::barbell_prop::BarbellProp>,
 }
 impl FullLab {
     pub fn new(p: FullParams) -> RenderResult<Self> {
@@ -211,7 +231,21 @@ impl FullLab {
         // BodyRig construction already produces a valid initial surface.
         // Binding a visual is not a physics command: keep the exact same
         // zero snapshot as FullSession until an explicit external tick.
+        if p.motion == BodyMotion::BarbellSquat {
+            if p.equipment == BodyEquipment::Armor {
+                return Err("squat unavailable for armor proxy".into());
+            }
+            r.prepare_barbell_squat()?;
+        }
         let vis = FullVisual::new(&r, &p)?;
+        let squat_bar = if p.motion == BodyMotion::BarbellSquat {
+            let mut b = crate::barbell_prop::BarbellProp::new(&renderer)?;
+            let m = r.body_metrics();
+            b.update(m.barbell_squat, m.time_s);
+            Some(b)
+        } else {
+            None
+        };
         let mesh = renderer.bind_materials(vis.topology(), vis.palette())?;
         Ok(Self {
             renderer,
@@ -219,9 +253,29 @@ impl FullLab {
             vis,
             mesh,
             p,
+            squat_bar,
         })
     }
+    pub fn squat_available(&self) -> bool {
+        matches!(self.vis, FullVisual::Human(_))
+    }
+    pub fn squat_info(&self) -> Value {
+        let active = self.p.motion == BodyMotion::BarbellSquat
+            && self.squat_bar.as_ref().is_some_and(|b| b.active);
+        json!({"available":self.squat_available(),"active":active,"bar_visible":active,"canonical_joint_count":21,"source_joint_count":0,"weighted_joint_count":0,"retargeted_joint_count":0,"body_ik":if active{self.rig.body_metrics().barbell_squat.map(crate::barbell_prop::metrics_json)}else{None},"mapping":"CC0 canonical IK only; no source finger rig or palm contact measurement"})
+    }
+    pub fn prepare_barbell_squat(&mut self) -> RenderResult<()> {
+        if !self.squat_available() {
+            return Err("squat unavailable for armor proxy".into());
+        }
+        self.rig.prepare_barbell_squat()?;
+        self.p.motion = BodyMotion::BarbellSquat;
+        self.update_visual()
+    }
     pub fn tick(&mut self) -> RenderResult<()> {
+        if self.p.motion == BodyMotion::BarbellSquat && !self.squat_available() {
+            return Err("squat unavailable for armor proxy".into());
+        }
         self.rig
             .set_base_acceleration_m_s2(self.p.external_accel_m_s2)?;
         self.rig.advance(1. / 120., self.p.motion)?;
@@ -229,6 +283,23 @@ impl FullLab {
     }
     pub fn update_visual(&mut self) -> RenderResult<()> {
         self.vis.refresh(&self.rig)?;
+        let m = self.rig.body_metrics();
+        if self.p.motion == BodyMotion::BarbellSquat
+            && m.barbell_squat.is_some()
+            && self.squat_bar.is_none()
+        {
+            self.squat_bar = Some(crate::barbell_prop::BarbellProp::new(&self.renderer)?);
+        }
+        if let Some(b) = &mut self.squat_bar {
+            b.update(
+                if self.p.motion == BodyMotion::BarbellSquat {
+                    m.barbell_squat
+                } else {
+                    None
+                },
+                m.time_s,
+            );
+        }
         if self.p.diagnostic && matches!(self.vis, FullVisual::Human(_)) {
             self.renderer
                 .update_materials(&self.mesh, self.vis.palette())?;
@@ -259,20 +330,80 @@ impl FullLab {
         camera: Camera,
         options: rabbit_render::RenderOptions,
     ) -> RenderResult<()> {
-        self.renderer.draw_options(
-            &self.mesh,
-            self.vis.frame(),
-            camera,
-            Dielectric {
-                skin_diffusion: self.p.skin_diffusion,
-                ..Dielectric::default()
-            },
-            options,
-        )
+        let body = (&self.mesh, self.vis.frame());
+        let dielectric = Dielectric {
+            skin_diffusion: self.p.skin_diffusion,
+            ..Dielectric::default()
+        };
+        if self.p.motion == BodyMotion::BarbellSquat {
+            if let Some(b) = &self.squat_bar {
+                if b.active {
+                    return self.renderer.draw_surfaces(
+                        &[body, (&b.mesh, &b.frame)],
+                        camera,
+                        dielectric,
+                        options,
+                    );
+                }
+            }
+        }
+        self.renderer
+            .draw_options(body.0, body.1, camera, dielectric, options)
+    }
+    pub fn pose_correctives_available(&self) -> bool {
+        matches!(&self.vis,FullVisual::Human(h) if h.pose_correctives_available())
+    }
+    pub fn pose_correctives_enabled(&self) -> bool {
+        matches!(&self.vis,FullVisual::Human(h) if h.pose_correctives_enabled())
+    }
+    pub fn pose_correctives_info(&self) -> Value {
+        match &self.vis {
+            FullVisual::Human(h) => h.pose_correctives_info(),
+            FullVisual::Proxy(_) => {
+                crate::joint_corrective::report(false, false, false, None, Default::default())
+            }
+        }
+    }
+    pub fn set_pose_correctives_enabled(&mut self, enabled: bool) -> RenderResult<()> {
+        if enabled && !self.pose_correctives_available() {
+            return Err("pose correctives unavailable on this visual".into());
+        }
+        if self.pose_correctives_enabled() == enabled {
+            return Ok(());
+        }
+        if let FullVisual::Human(h) = &mut self.vis {
+            let previous = h.pose_correctives_enabled();
+            h.set_pose_correctives_enabled(enabled)?;
+            if let Err(e) = h.refresh(&self.rig) {
+                h.set_pose_correctives_enabled(previous)?;
+                let _ = h.refresh(&self.rig);
+                return Err(e);
+            }
+            self.p.pose_correctives = enabled;
+        }
+        Ok(())
+    }
+    pub fn regional_skin_detail_available(&self) -> bool {
+        false
+    }
+    pub fn regional_skin_detail_enabled(&self) -> bool {
+        false
+    }
+    pub fn set_regional_skin_detail_enabled(&mut self, enabled: bool) -> RenderResult<()> {
+        if enabled {
+            return Err("regional skin strain detail requires an explicit verified local skin atlas reference".into());
+        }
+        Ok(())
     }
     pub fn set_equipment(&mut self, equipment: BodyEquipment) -> RenderResult<()> {
         self.rig.set_equipment(equipment);
         self.p.equipment = equipment;
+        if equipment == BodyEquipment::Armor {
+            self.p.pose_correctives = false;
+            if self.p.motion == BodyMotion::BarbellSquat {
+                self.p.motion = BodyMotion::Stand;
+            }
+        }
         self.vis = FullVisual::new(&self.rig, &self.p)?;
         self.mesh = self
             .renderer
@@ -297,7 +428,7 @@ impl FullLab {
         json!({"name":a.name,"backend":format!("{:?}",a.backend),"type":format!("{:?}",a.device_type),"driver":a.driver,"driver_info":a.driver_info})
     }
     pub fn info(&self) -> Value {
-        json!({"body":metrics(&self.rig),"render_vertices":self.vis.topology().vertex_count,"render_triangles":self.vis.topology().indices.len()/3,"render_tissue_transfer_max_m":self.vis.max_transfer_m()})
+        json!({"body":metrics(&self.rig),"render_vertices":self.vis.topology().vertex_count,"render_triangles":self.vis.topology().indices.len()/3,"render_tissue_transfer_max_m":self.vis.max_transfer_m(),"pose_correctives":self.pose_correctives_info()})
     }
 }
 pub fn benchmark(p: FullParams, frames: u32) -> RenderResult<Value> {
@@ -422,6 +553,9 @@ impl FullSession {
             }
             "engine_configure" => {
                 let p = self.p.update(a)?;
+                if p.motion == BodyMotion::BarbellSquat && self.p.motion != p.motion {
+                    self.r.prepare_barbell_squat()?;
+                }
                 if p.detail != self.p.detail {
                     self.r
                         .set_surface_lod(if p.detail == Detail::Close { 0 } else { 1 })?;
@@ -464,6 +598,10 @@ pub fn cli(mode: &str, mut args: impl Iterator<Item = String>) -> RenderResult<(
     let mut t = 1.0;
     let mut yaw = 20.;
     while let Some(k) = args.next() {
+        if k == "--pose-correctives" {
+            map.insert("pose_correctives".into(), json!(true));
+            continue;
+        }
         if k == "--diagnostic" {
             map.insert("diagnostic".into(), json!(true));
             continue;

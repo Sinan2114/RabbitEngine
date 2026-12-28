@@ -46,7 +46,7 @@ pub(crate) fn bounded_int(v: Option<&Value>, default: u64, max: u64) -> RenderRe
 fn schema(props: Value) -> Value {
     json!({"type":"object","properties":props,"additionalProperties":false})
 }
-fn list(full: bool, local_asset: bool, anatomy: bool) -> Value {
+fn list(full: bool, local_asset: Option<Value>, anatomy: bool) -> Value {
     if anatomy {
         return json!({"tools":[
             {"name":"engine_state","description":"Neutral CC0 envelope solver state and previous GPU benchmark.","inputSchema":schema(json!({}))},
@@ -55,10 +55,10 @@ fn list(full: bool, local_asset: bool, anatomy: bool) -> Value {
             {"name":"engine_benchmark","description":"Run bounded headless GPU benchmark on neutral anatomical envelope.","inputSchema":schema(json!({"frames":{"type":"integer","minimum":1,"maximum":600}}))}
         ]});
     }
-    if local_asset {
+    if let Some(local_schema) = local_asset {
         return json!({"tools":[
             {"name":"engine_state","description":"Local LocalAsset simulation settings and previous benchmark.","inputSchema":schema(json!({}))},
-            {"name":"engine_configure","description":"Configure neutral baseline motion/acceleration/LOD/material diagnostics; no arbitrary asset path.","inputSchema":schema(crate::local_asset_full::LocalSession::schema())},
+            {"name":"engine_configure","description":"Configure neutral baseline motion/acceleration/LOD/material diagnostics; no arbitrary asset path.","inputSchema":schema(local_schema)},
             {"name":"engine_step","description":"Advance body solver by fixed steps; GPU separate.","inputSchema":schema(json!({"steps":{"type":"integer","minimum":1,"maximum":600}}))},
             {"name":"engine_benchmark","description":"Independent full local LocalAsset dynamic GPU benchmark; measured imported asset transfer, no window/readback in throughput.","inputSchema":schema(json!({"frames":{"type":"integer","minimum":1,"maximum":600}}))}
         ]});
@@ -189,7 +189,7 @@ impl Session {
             ]}),
             "tools/list" => list(
                 self.full.is_some(),
-                self.local_asset.is_some(),
+                self.local_asset.as_ref().map(|session| session.schema()),
                 self.anatomy.is_some(),
             ),
             "tools/call" => {
@@ -261,6 +261,16 @@ pub fn serve_local_asset(input: impl BufRead, output: impl Write) -> RenderResul
         output,
         Session {
             local_asset: Some(crate::local_asset_full::LocalSession::new()?),
+            ..Session::default()
+        },
+    )
+}
+pub fn serve_local_sample(input: impl BufRead, output: impl Write) -> RenderResult<()> {
+    serve_impl(
+        input,
+        output,
+        Session {
+            local_asset: Some(crate::local_asset_full::LocalSession::new_local_sample()?),
             ..Session::default()
         },
     )

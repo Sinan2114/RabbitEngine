@@ -1,5 +1,5 @@
 // Original linear-light material: dielectric GGX and diffuse in separate targets.
-struct View { vp:mat4x4<f32>,eye_roughness:vec4<f32>,base_reflectance:vec4<f32>,scatter:vec4<f32>,light_vp:mat4x4<f32>,shadow:vec4<f32>,wet:vec4<f32>,wet_spot:vec4<f32>,display:vec4<f32>,ortho_to_eye:vec4<f32> }
+struct View { vp:mat4x4<f32>,eye_roughness:vec4<f32>,base_reflectance:vec4<f32>,scatter:vec4<f32>,light_vp:mat4x4<f32>,shadow:vec4<f32>,wet:vec4<f32>,wet_spot:vec4<f32>,display:vec4<f32>,ortho_to_eye:vec4<f32>,actor_placement:vec4<f32> }
 @group(0) @binding(0) var<uniform> view:View;
 @group(1) @binding(0) var base_color_tex:texture_2d<f32>;
 @group(1) @binding(1) var mr_tex:texture_2d<f32>;
@@ -46,9 +46,15 @@ fn key_shell_mm(world:vec3<f32>)->f32{
     let grad=length(vec3<f32>(view.light_vp[0].z,view.light_vp[1].z,view.light_vp[2].z));
     return max(0.,q.z-z)*1000./max(grad,1e-5);
 }
-struct V { @builtin(position) clip:vec4<f32>, @location(0) world:vec3<f32>, @location(1) normal:vec3<f32>, @location(2) reference:vec3<f32>, @location(3) mat:vec4<f32>, @location(4) props:vec4<f32>, @location(5) uv_mode:vec4<f32> }
-@vertex fn vs_main(@location(0) p:vec3<f32>,@location(1)n:vec3<f32>,@location(2) ref_p:vec3<f32>, @location(3) mat:vec4<f32>, @location(4) props:vec4<f32>,@location(5) uv_mode:vec4<f32>)->V {
-    var o:V;o.clip=view.vp*vec4<f32>(p,1.);o.world=p;o.normal=n;o.reference=ref_p;o.mat=mat;o.props=props;o.uv_mode=uv_mode;return o;
+struct V { @builtin(position) clip:vec4<f32>, @location(0) world:vec3<f32>, @location(1) normal:vec3<f32>, @location(2) reference:vec3<f32>, @location(3) mat:vec4<f32>, @location(4) props:vec4<f32>, @location(5) uv_mode:vec4<f32>, @location(6) regional_skin:vec3<f32>, @location(7) optical_quality:vec4<f32>, @location(8) @interpolate(flat) ground:u32 }
+@vertex fn vs_main(@location(0) p:vec3<f32>,@location(1)n:vec3<f32>,@location(2) ref_p:vec3<f32>, @location(3) mat:vec4<f32>, @location(4) props:vec4<f32>,@location(5) uv_mode:vec4<f32>, @location(6) regional_skin:vec3<f32>, @location(7) optical_quality:vec4<f32>, @builtin(instance_index) instance:u32)->V {
+    var wp=p;var wn=n;
+    if instance==1u {
+        let a=view.actor_placement;
+        wp=vec3<f32>(a.w*p.x+a.z*p.z+a.x,p.y,-a.z*p.x+a.w*p.z+a.y);
+        wn=vec3<f32>(a.w*n.x+a.z*n.z,n.y,-a.z*n.x+a.w*n.z);
+    }
+    var o:V;o.clip=view.vp*vec4<f32>(wp,1.);o.world=wp;o.normal=wn;o.reference=ref_p;o.mat=mat;o.props=props;o.uv_mode=uv_mode;o.regional_skin=regional_skin;o.optical_quality=optical_quality;o.ground=select(0u,1u,instance==2u);return o;
 }
 struct Lobes {diff:vec3<f32>,spec:vec3<f32>}
 fn light(n:vec3<f32>,v:vec3<f32>,l:vec3<f32>,r:f32,base:vec3<f32>,f0:vec3<f32>,metal:f32,power:vec3<f32>,angular:f32)->Lobes {
@@ -60,6 +66,65 @@ fn light(n:vec3<f32>,v:vec3<f32>,l:vec3<f32>,r:f32,base:vec3<f32>,f0:vec3<f32>,m
     let vis=0.5/max(0.0001,nl*sqrt(nv*nv*(1.-a2)+a2)+nv*sqrt(nl*nl*(1.-a2)+a2));
     let f=f0+(1.-f0)*pow(1.-vh,5.);
     return Lobes(nl*(1.-f)*(1.-metal)*base*power/3.14159265,nl*(d*vis*f)*power);
+}
+// Directional textile BRDF: a UV-aligned tangent frame from existing surface
+// differentials. Coverage/microgeometry stay on the original material; no
+// new mesh or imported weave normal is required.
+struct FabricFrame { tangent:vec3<f32>, valid:bool }
+fn fabric_frame(n:vec3<f32>,dx:vec3<f32>,dy:vec3<f32>,ux:vec2<f32>,uy:vec2<f32>)->FabricFrame{
+    let det=ux.x*uy.y-ux.y*uy.x;
+    if !(abs(det)>max(1e-12,1e-4*length(ux)*length(uy))) {
+        return FabricFrame(vec3<f32>(0.),false);
+    }
+    let raw=(dx*uy.y-dy*ux.y)/det;
+    let t=raw-n*dot(raw,n);let t2=dot(t,t);
+    if !(t2>1e-10 && t2<1e10) {return FabricFrame(vec3<f32>(0.),false);}
+    return FabricFrame(t*inverseSqrt(t2),true);
+}
+// Elliptical normalized GGX + height-correlated Smith masking. Same Schlick
+// dielectric energy and softbox broadening as the regular surface. This
+// different distribution redirects an existing lobe, rather than adding one.
+fn directional_fabric_light(n:vec3<f32>,t:vec3<f32>,v:vec3<f32>,l:vec3<f32>,
+                            r:f32,base:vec3<f32>,f0:vec3<f32>,metal:f32,
+                            power:vec3<f32>,angular:f32,strength:f32)->Lobes {
+    let nl=max(dot(n,l),0.);let nv=max(dot(n,v),.0001);
+    let hv=v+l;let h2=dot(hv,hv);
+    if nl<=0. || h2<=1e-8 {return Lobes(vec3<f32>(0.),vec3<f32>(0.));}
+    let h=hv*inverseSqrt(h2);let b=cross(n,t);
+    let a=max(.0016,clamp(r*r+angular*angular,0.,1.));
+    let aspect=sqrt(1.-.64*strength);
+    let ax=clamp(a/aspect,.0016,1.);let ay=clamp(a*aspect,.0016,1.);
+    let tx=dot(t,h)/ax;let ty=dot(b,h)/ay;let nh=clamp(dot(n,h),0.,1.);
+    let a2=tx*tx+ty*ty+nh*nh;
+    let d=1./max(3.14159265*ax*ay*a2*a2,1e-8);
+    let vt=ax*dot(t,v);let vb=ay*dot(b,v);
+    let lt=ax*dot(t,l);let lb=ay*dot(b,l);
+    let sv=sqrt(nv*nv+vt*vt+vb*vb);
+    let sl=sqrt(nl*nl+lt*lt+lb*lb);
+    let vis=.5/max(.0001,nl*sv+nv*sl);
+    let f=f0+(1.-f0)*pow(1.-clamp(dot(v,h),0.,1.),5.);
+    return Lobes(nl*(1.-f)*(1.-metal)*base*power/3.14159265,nl*(d*vis*f)*power);
+}
+// The studio cubemap is prefiltered isotropically. Approximate a wider lobe in
+// one tangent direction with two symmetric samples and normalized weights.
+// It is not a full anisotropic environment convolution.
+fn directional_fabric_studio(n:vec3<f32>,t:vec3<f32>,v:vec3<f32>,r:f32,f0:vec3<f32>,
+                             key:vec3<f32>,visibility:f32,strength:f32,
+                             center:vec3<f32>)->vec3<f32>{
+    let ray=reflect(-v,n);
+    let lateral=t-ray*dot(t,ray);let l2=dot(lateral,lateral);
+    if !(l2>1e-6) {return center;}
+    let across=lateral*inverseSqrt(l2);
+    let rr=clamp(r,.035,1.);
+    let spread=.72*rr;
+    let side_r=clamp(rr*.82,.035,1.);
+    let a=normalize(ray+spread*across);let b=normalize(ray-spread*across);
+    let La=textureSampleLevel(room_rad,studio_sampler,a,side_r*7.).rgb+
+        visibility*textureSampleLevel(key_rad,studio_sampler,key_probe_dir(a,key),side_r*7.).rgb;
+    let Lb=textureSampleLevel(room_rad,studio_sampler,b,side_r*7.).rgb+
+        visibility*textureSampleLevel(key_rad,studio_sampler,key_probe_dir(b,key),side_r*7.).rgb;
+    let F=directional_fresnel(max(dot(n,v),.001),rr,f0);
+    return mix(center,.5*center+.25*F*(La+Lb),strength);
 }
 fn hash(p:vec3<f32>)->f32{
     var t=fract(p*vec3<f32>(0.1237,0.1183,0.1371));t=t+dot(t,t.zxy+19.71);return fract((t.x+t.y)*t.z);
@@ -200,6 +265,105 @@ fn character_skin_field(p:vec3<f32>,footprint:f32)->CharacterSkin{
     let tint=vec3<f32>(1.)+tint_gain*(medium.value*vec3<f32>(.06,.115,.09)+meso.value*vec3<f32>(.030,.060,.044)+vec3<f32>(.032*fine.value+.048*pores.value+.015*furrow.value));
     let rough=mix(1.,.35,head)*(.036*medium.value+.040*meso.value+.024*fine.value-.024*pores.value-.009*furrow.value);
     return CharacterSkin(tint,rough,meso_amp*meso.slope+fine_amp*fine.slope+furrow_amp*furrow.slope+pore_amp*pores.slope);
+}
+// Model-independent surface metric from the rest and deformed first derivatives.
+// Gram-Schmidt resolves the reference tangent plane, F maps its basis to the
+// current world surface, and C=transpose(F)*F removes rigid translation and
+// rotation. No finite differences of strain or shared screen-pixel patterns.
+struct SkinStrain {
+    u:vec3<f32>, v:vec3<f32>, metric:vec3<f32>,
+    compression:f32, extension:f32, valid:bool
+}
+fn neutral_strain()->SkinStrain {
+    return SkinStrain(vec3<f32>(0.),vec3<f32>(0.),vec3<f32>(1.,0.,1.),0.,0.,false);
+}
+fn skin_surface_strain(rx:vec3<f32>,ry:vec3<f32>,dx:vec3<f32>,dy:vec3<f32>)->SkinStrain {
+    let a2=dot(rx,rx); let b2=dot(ry,ry);
+    // Reject degenerate reference charts and extremely foreshortened derivatives.
+    if !(a2>1e-14 && b2>1e-14) {return neutral_strain();}
+    let a=sqrt(a2); let u=rx/a; let along=dot(ry,u);
+    let ortho=ry-u*along; let b_ortho2=dot(ortho,ortho);
+    if !(b_ortho2>max(a2,b2)*1e-8) {return neutral_strain();}
+    let b=sqrt(b_ortho2); let v=ortho/b;
+    let f0=dx/a; let f1=(dy-f0*along)/b;
+    let c=vec3<f32>(dot(f0,f0),dot(f0,f1),dot(f1,f1));
+    // Bounds also reject NaN/Inf or pathological imported triangles. Folds
+    // are cosmetic and should disappear gracefully rather than blow up.
+    if !(c.x>=0. && c.x<=16. && c.z>=0. && c.z<=16. && abs(c.y)<=16.) {
+        return neutral_strain();
+    }
+    let trace=c.x+c.z;
+    let delta=sqrt(max((c.x-c.z)*(c.x-c.z)+4.*c.y*c.y,0.));
+    let large=.5*(trace+delta);
+    let small=max(c.x*c.z-c.y*c.y,0.)/max(large,1e-8);
+    if !(small>=.01 && large<=16.) {return neutral_strain();}
+    return SkinStrain(u,v,c,clamp(1.-sqrt(small),0.,.7),clamp(sqrt(large)-1.,0.,1.),true);
+}
+
+// Grooves are contours of original smooth 3-D gradient fields evaluated in
+// frozen rest coordinates, with local normal direction set by their analytic
+// tangent gradient. Only contours whose cross-groove direction actually
+// contracts are raised in contrast/depth. This avoids eigenvector sign flips
+// and unstable phase when the principal direction rotates between triangles.
+struct RegionalGroove { slope:vec3<f32>, presence:f32 }
+fn compression_groove(p:vec3<f32>,footprint:f32,s:SkinStrain,
+                      frequency:f32,salt:u32,amplitude:f32)->RegionalGroove {
+    let visible=1.-smoothstep(.10,.34,footprint*frequency);
+    if visible<=0. || amplitude<=1e-8 {return RegionalGroove(vec3<f32>(0.),0.);}
+    let f=skin_simplex(SKIN_ROT*p*frequency,salt);
+    let g=transpose(SKIN_ROT)*f.slope;
+    let tangent=vec2<f32>(dot(g,s.u),dot(g,s.v));
+    let g2=dot(tangent,tangent);
+    if g2<=1e-8 {return RegionalGroove(vec3<f32>(0.),0.);}
+    let d=tangent*inverseSqrt(g2);
+    let lambda=sqrt(max(s.metric.x*d.x*d.x+2.*s.metric.y*d.x*d.y+s.metric.z*d.y*d.y,0.));
+    let activate=smoothstep(.035,.32,clamp(1.-lambda,0.,.7));
+    let strength=visible*activate;
+    let halfwidth=.29;
+    let t=max(1.-f.value*f.value/(halfwidth*halfwidth),0.);
+    // A compact cubic depression; differentiating neither mask nor contraction
+    // avoids coarse triangle seams turning into fictitious normal spikes.
+    let slope=amplitude*strength*frequency*(6.*t*t*f.value/(halfwidth*halfwidth))*g;
+    return RegionalGroove(slope,strength*t*t*t);
+}
+fn regional_skin_field(p:vec3<f32>,footprint:f32,w:vec3<f32>,
+                       rx:vec3<f32>,ry:vec3<f32>,dx:vec3<f32>,dy:vec3<f32>)->CharacterSkin {
+    let clipped=clamp(w,vec3<f32>(0.),vec3<f32>(1.));let weights=clipped/max(dot(clipped,vec3<f32>(1.)),1.);
+    let mask=dot(weights,vec3<f32>(1.));
+    // Layers share the original rest-space analytic filter. Their individual
+    // frequencies stay fixed under blends, so interpolating region weights
+    // cannot slide the fine surface phase over a model.
+    let mottle=skin_band(p,48.,footprint,0x8e32a917u);
+    let grain=skin_band(p,410.,footprint,0x51c4bd27u);
+    let tint_gain=dot(weights,vec3<f32>(.035,.051,.041));
+    var tint=vec3<f32>(1.)+mottle.value*tint_gain*vec3<f32>(.55,1.,.75)
+                    +grain.value*mask*vec3<f32>(.008,.013,.011);
+    var roughness=dot(weights,vec3<f32>(-.008,.015,.022))
+                 +mask*(mottle.value*.012+grain.value*.014);
+    var slope=grain.slope*dot(weights,vec3<f32>(8e-6,18e-6,13e-6));
+    let s=skin_surface_strain(rx,ry,dx,dy);
+    if s.valid {
+        let compressed=smoothstep(.025,.30,s.compression);
+        let stretched=smoothstep(.035,.28,s.extension);
+        // Original bounded appearance priors: compressed microgeometry
+        // roughens while stretched microgeometry partly smooths. Existing
+        // diffuse radiance/skin diffusion and dielectric energy stay in charge.
+        roughness+=compressed*dot(weights,vec3<f32>(.035,.045,.065))-.023*stretched*mask;
+        slope*=1.-.40*stretched;
+        if s.compression>.035 {
+            let broad= compression_groove(p,footprint,s,118.,0x192f653du,
+                dot(weights,vec3<f32>(48e-6,96e-6,270e-6)));
+            let fine= compression_groove(p,footprint,s,285.,0x33175a09u,
+                dot(weights,vec3<f32>(22e-6,56e-6,77e-6)));
+            slope+=broad.slope+fine.slope;
+            let groove=clamp(broad.presence+.45*fine.presence,0.,1.)*mask;
+            // Small diffuse tint in the groove, not fake cast shadows or a
+            // claim of pressure-dependent physiology.
+            tint*=1.-groove*vec3<f32>(.013,.028,.024);
+            roughness+=.012*groove;
+        }
+    }
+    return CharacterSkin(tint,roughness,slope);
 }
 // Material-space water: flat-patch film, absorbed pore water and resolved free-surface
 // height are deliberately independent. A future solver can sample a field here.
@@ -413,6 +577,20 @@ struct GBuffer { @location(0) diffuse_coverage:vec4<f32>, @location(1) spec_dist
     let var_amp=select(0.35,1.,skin>0.5);
     var base=albedo*(1.+vec3<f32>(0.07,0.12,0.10)*low*var_amp+0.045*high*detail*var_amp);
     var r=clamp(select(view.eye_roughness.w,i.mat.w,use_mat)+(0.04*low+0.035*high*detail)*var_amp,0.,1.);
+    if i.ground==1u {
+        // A fixed metric grid on the stationary plane. Adaptive antialiasing and
+        // fade remove high frequency shimmer at distant/grazing views.
+        let gfoot=max(abs(dx.xz),abs(dy.xz));
+        let minor_dist=abs(fract(i.world.xz*4.+.5)-.5)*.25;
+        let major_dist=abs(fract(i.world.xz+.5)-.5);
+        let gfilter=max(gfoot,vec2<f32>(.00002));
+        let gminor=(1.-smoothstep(vec2<f32>(.00125),vec2<f32>(.00125)+gfilter,minor_dist))*(1.-smoothstep(vec2<f32>(.014),vec2<f32>(.10),gfoot));
+        let gmajor=(1.-smoothstep(vec2<f32>(.0025),vec2<f32>(.0025)+gfilter,major_dist))*(1.-smoothstep(vec2<f32>(.05),vec2<f32>(.35),gfoot));
+        let g=max(gminor.x,gminor.y)*.28+max(gmajor.x,gmajor.y)*.45;
+        base=mix(vec3<f32>(.095,.112,.12),vec3<f32>(.17,.193,.20),clamp(g,0.,1.));
+        r=.82;
+    }
+
     // The contact fixture supplies a signed deformation field in the skin-kind
     // interval. Raised edges acquire shallow material-space folds; compression
     // flattens the pore field. Legacy skin (kind 1) has exactly zero added relief.
@@ -545,6 +723,16 @@ struct GBuffer { @location(0) diffuse_coverage:vec4<f32>, @location(1) spec_dist
             n=surface_gradient(n,dx,dy,hx,hy);
         }
     }
+    // New layer is completely opt-in. Non-skin, signed contact/lab tags and
+    // masks cleared by the material builder never execute it. The existing
+    // master micro-normal control disables all new tint/roughness/detail.
+    let regional_enabled=(abs(raw_kind-1.)<1e-4 || character_skin) && skin>0.5
+        && view.scatter.w>0.5 && dot(i.regional_skin,vec3<f32>(1.))>0.;
+    if regional_enabled {
+        let regional=regional_skin_field(i.reference,pixel_m,i.regional_skin,ref_dx,ref_dy,dx,dy);
+        base*=regional.tint; r=clamp(r+regional.roughness,0.,1.);
+        n=character_gradient(n,geom_n,dx,dy,dot(regional.slope,ref_dx),dot(regional.slope,ref_dy));
+    }
     var top_n=n;var top_r=r;
     if view.wet.x>0. && (skin>0.5 || cloth) {
         // Pore filling reduces diffuse return (achromatic change in *linear* radiance).
@@ -561,12 +749,22 @@ struct GBuffer { @location(0) diffuse_coverage:vec4<f32>, @location(1) spec_dist
     if view.scatter.z>1.5 {key_l=vec3<f32>(-0.32,0.66,-0.65);key_e=vec3<f32>(2.8,2.55,2.32);fill_e*=0.75;rim_e*=0.35;}
     let key_dir=normalize(key_l);let visibility=key_visibility(i.world,geom_n,key_dir,dx,dy,!hair);
     let fill_dir=normalize(vec3<f32>(0.62,0.21,0.76));let rim_dir=normalize(vec3<f32>(0.31,0.53,-0.79));
+    let fabric_strength=clamp(i.optical_quality.w,0.,1.);
+    var fabric_tangent=FabricFrame(vec3<f32>(0.),false);
+    if (abs(raw_kind-3.)<1e-4 || character_knit) && cloth && map_mode>.5
+        && metal<.2 && fabric_strength>0. {
+        fabric_tangent=fabric_frame(n,dx,dy,ux,uy);
+    }
     var fiber=vec3<f32>(0.,1.,0.);var key:Lobes;var fill:Lobes;var rim:Lobes;
     if hair{
         fiber=strand_tangent(n,dx,dy,ux,uy);
         key=hair_light(n,fiber,v,key_dir,r,base,key_e,select(1.,0.42,kind>2.1));
         fill=hair_light(n,fiber,v,fill_dir,r,base,fill_e,select(1.,0.42,kind>2.1));
         rim=hair_light(n,fiber,v,rim_dir,r,base,rim_e,select(1.,0.42,kind>2.1));
+    }else if fabric_tangent.valid && view.display.x<.5{
+        key=directional_fabric_light(n,fabric_tangent.tangent,v,key_dir,r,base,f0,metal,key_e,.34,fabric_strength);
+        fill=directional_fabric_light(n,fabric_tangent.tangent,v,fill_dir,r,base,f0,metal,fill_e,.42,fabric_strength);
+        rim=directional_fabric_light(n,fabric_tangent.tangent,v,rim_dir,r,base,f0,metal,rim_e,.18,fabric_strength);
     }else{
         key=light(n,v,key_dir,r,base,f0,metal,key_e,0.34);
         fill=light(n,v,fill_dir,r,base,f0,metal,fill_e,0.42);
@@ -592,16 +790,31 @@ struct GBuffer { @location(0) diffuse_coverage:vec4<f32>, @location(1) spec_dist
             dl=base*(1.-es)*mix(irradiance,transmitted,iris_opacity);
         }
         sl=studio_spec(n,v,rr,fresnel,key_dir,visibility);
+        if fabric_tangent.valid {sl=directional_fabric_studio(n,fabric_tangent.tangent,v,rr,fresnel,key_dir,visibility,fabric_strength,sl);}
+        if optical_eye {
+            // Small studio card reflected in the cornea. Its center moves
+            // with the reflected ray, independently of the pigment UV.
+            let card=normalize(vec3<f32>(-.42,.36,.83));
+            let delta=(refl-card)*vec3<f32>(6.2,9.,5.);
+            let catchlight=exp(-dot(delta,delta));
+            sl+=vec3<f32>(1.75,1.87,2.)*catchlight*(.48+.52*visibility);
+        }
         if character_skin{
             // Two normalized oil/surface microfacet lobes over the donor diffuse layer,
             // not two independent layers each with the full dielectric energy.
-            let r0=clamp(rr*.57,.16,.51);let r1=clamp(rr*1.14,.28,.94);
-            let weight=.32;
+            // Continuous chroma proxy for redder areas of the donor map.
+            // A roughness bias only; no painted-in facial highlights.
+            let red=smoothstep(.57,.78,(base.r-base.g)/max(base.r,.03));
+            let r0=clamp(rr*.51,.145,.38)*(1.-.24*red);
+            let r1=clamp(rr*1.05,.28,.89);
+            let weight=.44+.26*red;
             sl=mix(studio_spec(n,v,r1,fresnel,key_dir,visibility),
                    studio_spec(n,v,r0,fresnel,key_dir,visibility),weight);
             let coupled=mix(directional_fresnel(max(dot(n,v),.001),r1,fresnel),
                             directional_fresnel(max(dot(n,v),.001),r0,fresnel),weight);
-            dl=base*(1.-coupled)*irradiance;
+            dl=base*(1.-coupled)*irradiance*vec3<f32>(1.055,1.,.992);
+            let edge=pow(1.-clamp(dot(n,v),0.,1.),2.)*max(dot(n,rim_dir),0.);
+            sl+=vec3<f32>(.17,.25,.34)*edge;
             // Small opposite-side leakage. Shell is inferred from nearest key depth,
             // not a subject scan; reject near-coincident/implausibly thick blockers.
             let back=max(-dot(geom_n,key_dir),0.);
@@ -618,7 +831,8 @@ struct GBuffer { @location(0) diffuse_coverage:vec4<f32>, @location(1) spec_dist
             // Dominant fiber light lobes approximate explicit softboxes. Replace old
             // hemispherical ambient with the diffuse studio response.
             dl=key.diff*visibility+fill.diff+rim.diff+base*.42*textureSampleLevel(room_irr,studio_sampler,n,0.).rgb;
-            sl=key.spec*visibility+fill.spec+rim.spec+.12*sl;
+            let edge=pow(1.-clamp(abs(dot(n,v)),0.,1.),2.)*max(dot(n,rim_dir),0.);
+            sl=1.38*(key.spec*visibility+fill.spec+rim.spec)+.16*sl+vec3<f32>(.055,.084,.12)*edge;
         }
     }
     let dry_spec=sl;
@@ -646,5 +860,19 @@ struct GBuffer { @location(0) diffuse_coverage:vec4<f32>, @location(1) spec_dist
     var debug=vec3<f32>(0.);
     switch mode {case 1u:{debug=base;}case 2u:{debug=vec3<f32>(r);}case 3u:{debug=vec3<f32>(metal);}case 4u:{debug=n*0.5+0.5;}case 5u:{debug=dl/(dl+1.);}case 6u:{debug=sl/(sl+1.);}case 7u:{debug=vec3<f32>(skin);}case 8u:{debug=i.mat.xyz;}case 10u:{debug=vec3<f32>(visibility);}case 11u:{debug=select(vec3<f32>(0.02),fiber*0.5+0.5,hair);}case 12u:{debug=vec3<f32>(water.film,water.uptake,clamp(water.height_m/.0014,0.,1.));}case 13u:{debug=i.mat.xyz;}default:{}}
     if mode!=0u{return GBuffer(vec4<f32>(debug,1.),vec4<f32>(0.));}
-    return GBuffer(vec4<f32>(dl,0.75+0.25*skin),vec4<f32>(sl,length(view.eye_roughness.xyz-i.world)));
+    // The profiled pass uses distance along the orthographic camera axis, not
+    // distance to a point eye. Its alpha >1.2 encodes the radius and identifies
+    // that depth convention; legacy/non-skin depths are never mixed with it.
+    let sss_mask=clamp(i.optical_quality.xyz,vec3<f32>(0.),vec3<f32>(1.));
+    let sss_total=dot(sss_mask,vec3<f32>(1.));
+    if (abs(raw_kind-1.)<1e-4 || character_skin) && skin>0.5
+        && view.scatter.x>.3 && sss_total>0. {
+        let w=sss_mask/max(sss_total,1.);
+        // Artistic lateral diffusion distances, not inferred tissue thickness.
+        let radius=clamp(1.+dot(w,vec3<f32>(.30,-.10,-.32)),.68,1.30);
+        let axial_depth=max(dot(view.eye_roughness.xyz-i.world,view.ortho_to_eye.xyz),0.);
+        return GBuffer(vec4<f32>(dl,1.25+.125*radius),vec4<f32>(sl,axial_depth));
+    }
+    // Reserve 0.625 for fibers so the resolve can soften subpixel wisps.
+    return GBuffer(vec4<f32>(dl,select(0.75+0.25*skin,.625,hair)),vec4<f32>(sl,length(view.eye_roughness.xyz-i.world)));
 }

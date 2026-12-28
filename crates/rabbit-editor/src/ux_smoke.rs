@@ -240,7 +240,7 @@ fn wheel(i: &mut RawInput, p: egui::Pos2, delta: f32) {
         modifiers: Modifiers::NONE,
     });
 }
-pub(crate) fn camera_input(f: u32, ctx: &Context, i: &mut RawInput) {
+pub(crate) fn camera_input(f: u32, ctx: &Context, i: &mut RawInput, extended: bool, local: bool) {
     if f < 2 {
         ctx.data_mut(|d| d.insert_temp(Id::unique("ux.record"), true));
         return;
@@ -286,9 +286,50 @@ pub(crate) fn camera_input(f: u32, ctx: &Context, i: &mut RawInput) {
             pointer(i, p, PointerButton::Primary, f == 151);
         }
         157 => click(i, rect(ctx, "cadence reset").center()),
+        163 if extended && local => click(i, rect(ctx, "compare toggle").center()),
+        165 if extended && local => click(i, rect(ctx, "walk-roam").center()),
+        182 if extended && local => click(i, rect(ctx, "camera-track").center()),
+        192 | 204 if extended && local => click(i, rect(ctx, "play").center()),
+        202 if extended && local => click(i, rect(ctx, "walk-in-place").center()),
+        215 | 222 if extended => click(i, rect(ctx, "camera-view-menu").center()),
+        217 if extended => click(i, rect(ctx, "Top view").center()),
+        224 if extended => click(i, rect(ctx, "Level turntable").center()),
+        228 if extended => pointer(i, c, PointerButton::Secondary, true),
+        229 if extended => i.events.push(Event::PointerMoved(c + egui::vec2(65., 70.))),
+        230 if extended => pointer(i, c + egui::vec2(65., 70.), PointerButton::Secondary, false),
         _ => {}
     }
 }
+pub(crate) fn squat_input(f: u32, ctx: &Context, i: &mut RawInput) {
+    if f < 2 {
+        ctx.data_mut(|d| d.insert_temp(Id::unique("ux.record"), true));
+        return;
+    }
+    let label = match f {
+        2 | 36 => Some("Squat"),
+        33 => Some("Stand"),
+        _ => None,
+    };
+    if let Some(label) = label {
+        click(i, rect(ctx, label).center());
+    }
+}
+
+pub(crate) fn skin_input(f: u32, ctx: &Context, i: &mut RawInput) {
+    if f < 2 {
+        ctx.data_mut(|d| d.insert_temp(Id::unique("ux.record"), true));
+        return;
+    }
+    let which = match f {
+        5 | 8 | 13 | 18 => Some("skin:regional"),
+        2 | 22 | 26 => Some("skin:correctives"),
+        _ => None,
+    };
+    if let Some(key) = which {
+        click(i, rect(ctx, key).center());
+    }
+}
+
 pub(crate) fn tool_input(f: u32, ctx: &Context, i: &mut RawInput) {
     if f < 2 {
         ctx.data_mut(|d| d.insert_temp(Id::unique("ux.record"), true));
@@ -318,6 +359,7 @@ impl Editor {
             }
             65 => {
                 assert!(pose.span < 0.24, "macro focus span");
+                println!("macro_framebuffer={:?}", self.scene.renderer().dimensions());
                 if let Some(p) = self.screenshot.take() {
                     self.capture_ui(ctx, p);
                 }
@@ -340,9 +382,9 @@ impl Editor {
             }
             140 => {
                 assert!(self.compare_texture.is_some());
-                assert!(self.scene.floor_visible());
+                assert_eq!(self.scene.floor_visible(), self.scene.asset.is_local());
                 println!(
-                    "camera_workflows=pass wheel orbit pan focus macro navigate esc finder compare floor"
+                    "camera_workflows=pass wheel orbit pan focus macro navigate esc finder compare floor-support"
                 );
             }
             148 => assert_eq!(self.scene.p.motion, rabbit_body::BodyMotion::Walk),
@@ -356,5 +398,151 @@ impl Editor {
             }
             _ => {}
         }
+        if !self.max_frames.is_some_and(|n| n >= 240) {
+            return;
+        }
+        if self.scene.asset == Asset::Cc0 {
+            match self.frames {
+                219 => assert!(
+                    (pose.pitch - std::f32::consts::FRAC_PI_2).abs() < 1e-5,
+                    "actual Top menu"
+                ),
+                226 => {
+                    assert!(pose.pitch.abs() < 1e-5, "actual Level menu");
+                    ctx.data_mut(|d| d.insert_temp(id("level_yaw"), pose.yaw));
+                }
+                232 => {
+                    let yaw = ctx.data(|d| d.get_temp::<f32>(id("level_yaw"))).unwrap();
+                    assert!(pose.pitch.abs() < 1e-5 && (pose.yaw - yaw).abs() > 0.05);
+                    println!("public_camera_top_level=pass; local roam intentionally unavailable");
+                }
+                _ => {}
+            }
+            return;
+        }
+        type Sample = (crate::world_walk::Placement, [f32; 3], f32, u64);
+        let sample = (
+            self.scene.placement(),
+            self.camera.pose.pivot,
+            self.scene.walk_route.diagnostics().distance_m,
+            self.completed_ticks,
+        );
+        let save = |name| ctx.data_mut(|d| d.insert_temp(id(name), sample));
+        let load = |name| {
+            ctx.data(|d| d.get_temp::<Sample>(id(name)))
+                .expect("world camera sample")
+        };
+        match self.frames {
+            168 => {
+                assert!(
+                    self.scene.walk_route.enabled() && !self.compare && !self.camera.follow_actor
+                );
+                save("world_fixed");
+            }
+            180 => {
+                let old = load("world_fixed");
+                assert!(sample.2 > old.2 + 0.05, "actual route distance advances");
+                assert_eq!(
+                    sample.1, old.1,
+                    "camera remains fixed in world while the actor moves"
+                );
+                assert_ne!(sample.0, old.0);
+            }
+            185 => {
+                assert!(self.camera.follow_actor);
+                save("world_follow");
+            }
+            190 => {
+                let old = load("world_follow");
+                assert!(sample.2 > old.2);
+                let expected = sample.0.world_point(old.0.local_point(old.1));
+                let error = expected
+                    .into_iter()
+                    .zip(sample.1)
+                    .map(|(a, b)| (a - b).powi(2))
+                    .sum::<f32>()
+                    .sqrt();
+                assert!(error < 0.003, "actual root track mismatch {error}");
+            }
+            194 => {
+                assert!(!self.running);
+                save("world_paused");
+            }
+            200 => {
+                let old = load("world_paused");
+                assert_eq!(
+                    (sample.0, sample.3),
+                    (old.0, old.3),
+                    "pause must freeze actor and placement"
+                );
+            }
+            206 => assert!(self.running && !self.scene.walk_route.enabled()),
+            213 => {
+                let old = load("world_paused");
+                assert_eq!(
+                    sample.0, old.0,
+                    "In place must freeze current world location"
+                );
+                assert!(sample.3 > old.3, "In-place playback still steps body");
+            }
+            219 => assert!(
+                (pose.pitch - std::f32::consts::FRAC_PI_2).abs() < 1e-5,
+                "actual Top menu"
+            ),
+            226 => {
+                assert!(pose.pitch.abs() < 1e-5, "actual Level menu");
+                ctx.data_mut(|d| d.insert_temp(id("level_yaw"), pose.yaw));
+            }
+            232 => {
+                let yaw = ctx.data(|d| d.get_temp::<f32>(id("level_yaw"))).unwrap();
+                assert!(
+                    pose.pitch.abs() < 1e-5 && (pose.yaw - yaw).abs() > 0.05,
+                    "Level turntable horizontal lock"
+                );
+                println!("camera_world_workflows=pass fixed_world_roam real_root_track pause_freezes_placement in_place_body_ticks top_menu level_horizontal_orbit");
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn rig_workflow_input(f: u32, ctx: &Context, i: &mut RawInput) {
+    if f < 2 {
+        ctx.data_mut(|d| d.insert_temp(Id::unique("ux.record"), true));
+        return;
+    }
+    let button = match f {
+        2 => Some("Rig"),
+        4 => Some("rig-filter"),
+        8 => Some("rig-joint:LeftForeArm"),
+        10 => Some("rig-focus"),
+        12 => Some("rig-pose"),
+        18 => Some("rig-reset"),
+        21 => Some("rig-ik"),
+        25 => Some("Cloth"),
+        28 => Some("cloth-mounted"),
+        31 => Some("cloth-focus"),
+        33 => Some("cloth-run"),
+        35 => Some("cloth-mechanics"),
+        46 => Some("cloth-moisture"),
+        58 => Some("cloth-wet"),
+        65 => Some("cloth-view:Moisture"),
+        82 => Some("cloth-run"),
+        _ => None,
+    };
+    if let Some(b) = button {
+        click(i, rect(ctx, b).center());
+    }
+    if f == 5 {
+        i.events.push(Event::Text("LeftForeArm".into()));
+    }
+    if matches!(f, 14 | 15) {
+        let r = rect(ctx, "rig-angle-X");
+        pointer(
+            i,
+            egui::pos2(r.left() + 34., r.center().y),
+            PointerButton::Primary,
+            f == 14,
+        );
     }
 }

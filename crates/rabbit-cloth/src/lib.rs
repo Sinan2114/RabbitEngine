@@ -1,4 +1,6 @@
 //! Independent SI-space XPBD shell solver. No renderer, body or asset dependency.
+pub mod mounted_contact;
+pub mod sleeve;
 use glam::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 pub type Result<T> = std::result::Result<T, &'static str>;

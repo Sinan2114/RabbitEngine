@@ -11,7 +11,7 @@ use std::{
     io::{self, Write},
     time::Instant,
 };
-const USAGE:&str="rabbit-body c2-cycle <profile> [requested_hz]\nrabbit-body c2-compare <profile> [requested_hz]\nrabbit-body c2-bench <profile> [requested_hz]\nrabbit-body gait-compare <profile> [legacy|pendular|reference-calibrated|both|all]\nrabbit-body gait-curves <profile> [legacy|pendular|reference-calibrated]\nrabbit-body gait-holdout <profile> [legacy|pendular|reference-calibrated|all]\nrabbit-body gait-holdout-curves <profile> [legacy|pendular|reference-calibrated]\nrabbit-body gait-bench <profile> [style] [cadence_hz]\nrabbit-body coupling-compare\nrabbit-body contact-bench <reference|coupled|compact|json-file>\nrabbit-body profile-dump <reference|compact|json-file>\nrabbit-body profile-compare [profile ...]\nrabbit-body profile-bench <reference|compact|json-file>\nrabbit-body profile-replay-schema\nrabbit-body profile-replay <profile> <canonical.csv|->\nrabbit-body body <stand|walk|jump> <baseline|cloth|armor> <seconds:0..30> [close|far|high]\nrabbit-body body-bench [close|far|high]\nrabbit-body body-pulse <x|y|z> <acceleration_m_s2> <baseline|cloth|armor> [close|far|high]\nrabbit-body body-obj <stand|walk|jump> <baseline|cloth|armor> <seconds:0..30> [close|far|high]\nrabbit-body hold <angle_deg:0..135> <hand_kg:0..20> [close|far]\nrabbit-body bench [close|far]\nrabbit-body press <peak_kpa:0..12> [close|far]\nrabbit-body obj <angle_deg> <hand_kg> [close|far]  (stdout, no files overwritten)";
+const USAGE:&str="rabbit-body c2-cycle <profile> [requested_hz]\nrabbit-body c2-compare <profile> [requested_hz]\nrabbit-body c2-bench <profile> [requested_hz]\nrabbit-body gait-compare <profile> [legacy|pendular|reference-calibrated|both|all]\nrabbit-body gait-curves <profile> [legacy|pendular|reference-calibrated]\nrabbit-body gait-holdout <profile> [legacy|pendular|reference-calibrated|all]\nrabbit-body gait-holdout-curves <profile> [legacy|pendular|reference-calibrated]\nrabbit-body gait-bench <profile> [style] [cadence_hz]\nrabbit-body coupling-compare\nrabbit-body contact-bench <reference|coupled|compact|json-file>\nrabbit-body profile-dump <reference|compact|json-file>\nrabbit-body profile-compare [profile ...]\nrabbit-body profile-bench <reference|compact|json-file>\nrabbit-body profile-replay-schema\nrabbit-body profile-replay <profile> <canonical.csv|->\nrabbit-body body <stand|walk|jump|squat> <baseline|cloth|armor> <seconds:0..30> [close|far|high]\nrabbit-body body-bench [close|far|high]\nrabbit-body body-pulse <x|y|z> <acceleration_m_s2> <baseline|cloth|armor> [close|far|high]\nrabbit-body body-obj <stand|walk|jump|squat> <baseline|cloth|armor> <seconds:0..30> [close|far|high]\nrabbit-body hold <angle_deg:0..135> <hand_kg:0..20> [close|far]\nrabbit-body bench [close|far]\nrabbit-body press <peak_kpa:0..12> [close|far]\nrabbit-body obj <angle_deg> <hand_kg> [close|far]  (stdout, no files overwritten)";
 fn detail(s: Option<&String>) -> Result<Detail, &'static str> {
     match s.map(String::as_str).unwrap_or("close") {
         "close" => Ok(Detail::Close),
@@ -52,6 +52,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             "stand" => BodyMotion::Stand,
             "walk" => BodyMotion::Walk,
             "jump" => BodyMotion::Jump,
+            "squat" | "barbell-squat" => BodyMotion::BarbellSquat,
             _ => return Err("unknown motion".into()),
         };
         let eq = equipment(&a[2])?;
@@ -65,6 +66,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             for _ in 0..60 {
                 r.advance(1. / 60., BodyMotion::Stand)?;
             }
+        }
+        if motion == BodyMotion::BarbellSquat {
+            r.prepare_barbell_squat()?;
         }
         if a[0] == "body" {
             println!("time_s,root_y_m,left_contact,right_contact,max_tissue_mm,tissue_energy_j,volume_error,armor_kg,left_thigh_force_n,right_thigh_force_n");

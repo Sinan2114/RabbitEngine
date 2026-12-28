@@ -105,6 +105,12 @@ impl LocalLocalAsset {
         let b = *self.bones.get(segment)?;
         let (p, q, s) = if self.source_pose {
             (b.o, Quat::IDENTITY, 1.)
+        } else if let Some(r) = self
+            .source_rig
+            .as_ref()
+            .filter(|_| self.motion != rabbit_body::BodyMotion::BarbellSquat)
+        {
+            r.segment_pose(segment)
         } else {
             let (tf, _, _) = super::pose_inputs(&self.bones, self.rig.dynamics());
             let t = tf[segment];

@@ -5,8 +5,11 @@ mod camera_rig;
 mod capture;
 mod character_ui;
 mod clock;
+mod cloth_ui;
 mod field_guide;
 mod holdout;
+mod knit_ui;
+mod live_rig;
 mod measured;
 mod model_tool_ui;
 mod pause_cache;
@@ -15,12 +18,16 @@ mod physics_ui;
 mod probe_ui;
 mod profiling;
 mod scene;
+mod skin_ui;
+mod squat_ui;
 mod sweep;
 mod sweep_ui;
 mod ux_smoke;
 mod view_modes;
+mod viewport_sizing;
 mod workbench;
 mod workspace;
+mod world_walk;
 use rabbit_body::{BodyEquipment, BodyMotion, TissueZone};
 
 use rabbit_lab::full::FullParams;
@@ -31,6 +38,9 @@ use std::{collections::VecDeque, time::Instant};
 struct Editor {
     scene: Scene,
     band_panel: Option<Box<band_ui::BandPanel>>,
+    knit_panel: Option<Box<knit_ui::KnitPanel>>,
+    rig_ui: live_rig::RigUi,
+    cloth_ui: cloth_ui::ClothUi,
     probe_panel: Option<Box<probe_ui::ProbePanel>>,
     body_editor: character_ui::CharacterPanel,
     body_smoke: bool,
@@ -56,6 +66,7 @@ struct Editor {
     running: bool,
     speed: f32,
     camera: camera_rig::CameraRig,
+    viewport_sizing: viewport_sizing::ViewportSizing,
     rendered_camera: rabbit_render::Camera,
     camera_smoke: bool,
     tool_smoke: Option<rabbit_lab::model_contact::ContactTool>,
@@ -94,6 +105,10 @@ struct Editor {
     primary_key: Option<pause_cache::PrimaryKey>,
     primary_stale: bool,
     pause_cache_smoke: Option<pause_cache::Smoke>,
+    skin_smoke: Option<skin_ui::Smoke>,
+    squat_smoke: Option<squat_ui::Smoke>,
+    squat_targets: bool,
+    squat_show_rig: bool,
     primary_smoke_hash: u64,
     secondary_counts: profiling::RenderCounts,
     render_options: rabbit_render::RenderOptions,
@@ -128,6 +143,9 @@ impl Editor {
         let mut editor = Self {
             scene,
             band_panel: None,
+            knit_panel: None,
+            rig_ui: Default::default(),
+            cloth_ui: Default::default(),
             probe_panel: None,
             body_editor: Default::default(),
             body_smoke: false,
@@ -153,6 +171,7 @@ impl Editor {
             running,
             speed: 1.0,
             camera: Default::default(),
+            viewport_sizing: Default::default(),
             rendered_camera: camera_rig::CameraRig::default().pose.camera(),
             camera_smoke: false,
             tool_smoke: None,
@@ -191,6 +210,10 @@ impl Editor {
             primary_key: None,
             primary_stale: false,
             pause_cache_smoke: None,
+            skin_smoke: None,
+            squat_smoke: None,
+            squat_targets: false,
+            squat_show_rig: false,
             primary_smoke_hash: 0,
             secondary_counts: Default::default(),
             render_options: Default::default(),
@@ -248,6 +271,17 @@ impl Editor {
         let hair = self.scene.hair_enabled();
         let cloth = self.scene.cloth_enabled();
         let hair_dynamics = self.scene.hair_dynamics_enabled();
+        let regional_skin = self.scene.regional_skin_detail_enabled();
+        let body_scattering = self.scene.skin_scattering_profile_enabled();
+        let directional_fabric = self.scene.directional_fabric_strength();
+        let mounted = self
+            .scene
+            .stockings
+            .as_ref()
+            .map(cloth_ui::FabricConfig::from);
+        // Keep the actual setting through LOD/reset, even if an external
+        // configuration path reconstructed params.
+        params.pose_correctives = self.scene.pose_correctives_enabled();
         match Scene::new(self.scene.asset, params, self.scene.retarget).and_then(|mut s| {
             if s.asset.is_local() {
                 s.set_floor_visible(floor)?;
@@ -255,12 +289,20 @@ impl Editor {
                     s.set_body_shape(shape)?;
                 }
             }
+            s.retain_world_route(&self.scene.walk_route)?;
             s.rig_mut().set_walk_frequency_hz(cadence)?;
             if attachment {
                 let a = rabbit_body::TissueAttachments::for_profile(s.rig().anatomy());
                 s.rig_mut().set_tissue_attachments(Some(a))?;
             }
             s.set_hair(hair)?;
+            s.set_regional_skin_detail_enabled(regional_skin)?;
+            s.set_skin_scattering_profile_enabled(body_scattering)?;
+            s.set_directional_fabric_strength(directional_fabric)?;
+            if let Some(config) = mounted {
+                s.enable_stockings(true)?;
+                config.apply(s.stockings.as_mut().expect("new mounted garment"));
+            }
             if s.cloth_available() {
                 s.set_cloth_enabled(cloth)?;
             }
@@ -268,7 +310,18 @@ impl Editor {
             Ok(s)
         }) {
             Ok(s) => {
+                self.release_fabric_grip();
+                self.cloth_ui.reset_episode();
+                self.cloth_ui.pull_armed = false;
                 self.scene = s;
+                self.viewport_sizing.invalidate();
+                if mounted.is_some() {
+                    self.log(
+                        false,
+                        "Mounted fabric recreated; settings retained, tear and water episode reset"
+                            .into(),
+                    );
+                }
                 self.scene_generation += 1;
                 self.timings.gpu_ms = None;
                 self.timings.gpu_sample_frame = None;
@@ -297,9 +350,22 @@ impl Editor {
     }
 
     fn set_playback_running(&mut self, running: bool) {
+        if running {
+            self.cloth_ui.stop();
+        }
         if self.running != running {
             self.running = running;
             self.restart_playback_clock();
+            if running
+                && self.scene.p.motion == BodyMotion::Walk
+                && self.scene.walk_route.enabled()
+                && self.camera.focus_label == "Character"
+                && !self.camera.follow_actor
+                && self.scene.walk_route.diagnostics().ticks == 0
+                && self.camera.pose.span >= 1.5
+            {
+                self.camera.frame_route();
+            }
         }
     }
 
@@ -307,6 +373,7 @@ impl Editor {
         serde_json::json!({"fixed_step_s":clock::DT,"completed_ticks":self.completed_ticks,
            "wet_ticks":self.wet_ticks,"wet_elapsed_s":self.render_options.wet.elapsed_s,
            "dropped_sim_time_s":self.dropped_sim_s,"discarded_on_pause_s":self.discarded_on_pause_s,
+           "fabric_only_ticks":self.cloth_ui.fabric_only_ticks,"fabric_only_dropped_s":self.cloth_ui.fabric_only_dropped_s,
            "last_queue":self.step_report.json()})
     }
 
@@ -314,7 +381,18 @@ impl Editor {
         // Source-pose exercises intentionally issue no-op ticks. Do not count
         // them as elapsed time or advance material/guide clocks.
         if self.scene.retarget {
+            let support = (self.scene.p.motion == BodyMotion::Walk
+                && self.scene.walk_route.enabled()
+                && !self.lab.active())
+            .then(|| world_walk::SupportFrame::from_rig(self.scene.rig()));
             self.scene.tick()?;
+            if let Some(before) = support {
+                let (old, new) = self.scene.advance_walk_placement(before)?;
+                self.camera.actor_placed(old, new);
+            }
+            if self.scene.stockings.is_some() {
+                self.cloth_ui.note_step();
+            }
             self.completed_ticks += 1;
             let wet = &mut self.render_options.wet;
             let enabled = wet.load > 0.;
@@ -326,6 +404,11 @@ impl Editor {
 
     fn step(&mut self, dt: f64, ctx: &egui::Context) -> RenderResult<()> {
         let sim_start = Instant::now();
+        let raw_dt = dt;
+        let body_was_running = self.running;
+        if body_was_running {
+            self.cloth_ui.stop();
+        }
         let resumed = self.resumed_at.take().map(|t| t.elapsed().as_secs_f64());
         let dt = if self.clock_smoke {
             dt
@@ -355,11 +438,36 @@ impl Editor {
         };
         self.carry = self.step_report.carry_after_s;
         self.dropped_sim_s += self.step_report.dropped_s;
+        if !body_was_running && error.is_none() {
+            if let Err(e) = self.advance_fabric_only(raw_dt) {
+                error = Some(e);
+            }
+        }
         self.timings.sim_ms = sim_start.elapsed().as_secs_f64() * 1000.;
         if let Some(e) = error {
             return Err(e);
         }
         self.sync_camera_mode();
+        self.camera.advance_zoom(raw_dt as f32);
+        let canonical = self.scene.rig().joints().map(|p| self.scene.world_point(p));
+        let source = self.scene.actor().and_then(|a| a.source_joints());
+        self.camera.guard_actor(
+            canonical.into_iter().chain(
+                source
+                    .into_iter()
+                    .flatten()
+                    .map(|j| self.scene.world_point(j.position_m)),
+            ),
+        );
+        if let Some((w, h)) = self
+            .viewport_sizing
+            .candidate(self.scene.renderer().dimensions())
+        {
+            self.scene.resize_render(w, h)?;
+            self.viewport_sizing.applied((w, h));
+            self.primary_key = None;
+            self.body_editor.reference_key = None;
+        }
         let cam = self.camera.pose.camera();
         let key = pause_cache::PrimaryKey::new(self);
         // Mounted contact currently exposes direct mutable parameters. Always
@@ -401,7 +509,7 @@ impl Editor {
                 self.timings.query_ms = query_start.elapsed().as_secs_f64() * 1000.;
             }
             let transfer_start = Instant::now();
-            if self.pause_cache_smoke.is_some() {
+            if self.pause_cache_smoke.is_some() || self.skin_smoke.is_some() {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 capture.rgba.hash(&mut h);
@@ -424,10 +532,17 @@ impl Editor {
                 self.compare_channel = rabbit_render::MaterialChannel::WorldNormal;
             }
             if let Some(reference) = &mut self.body_editor.reference {
+                let (w, h) = self.scene.renderer().dimensions();
+                if reference.resize_render(w, h)? {
+                    self.body_editor.reference_key = None;
+                }
+                reference.set_render_placement(self.scene.placement())?;
                 let key = character_ui::ReferenceKey::new(
                     self.camera.pose,
                     self.scene.floor_visible(),
                     self.render_options,
+                    self.scene.placement(),
+                    self.scene.renderer().dimensions(),
                 );
                 if self.body_editor.reference_key != Some(key) || self.compare_texture.is_none() {
                     reference.head_view = self.scene.head_view;
@@ -790,6 +905,10 @@ fn upload_preview(
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|s| s == "--knit-lab") {
+        args.next();
+        return knit_ui::run(args);
+    }
     if args.peek().is_some_and(|s| s == "--probe-lab") {
         args.next();
         return probe_ui::run(args);
@@ -799,9 +918,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return band_ui::run(args);
     }
     let mut frames = None;
+    let mut stockings = false;
+    let mut stocking_test = false;
+    let mut rig_workflow_smoke = false;
+    let mut bones = false;
+    let mut calf = false;
     let mut body_smoke = false;
     let mut clock_smoke = false;
     let mut pause_cache_smoke = false;
+    let mut skin_smoke = false;
+    let mut squat_smoke = false;
+    let mut startup_motion: Option<BodyMotion> = None;
+    let mut world_walk: Option<bool> = None;
+    let mut camera_view: Option<String> = None;
+    let mut pose_correctives = false;
+    let mut regional_skin_detail = false;
     let mut camera_smoke = false;
     let mut tool_smoke = None;
     let mut tool_macro = false;
@@ -856,9 +987,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 frames = Some(n);
             }
             "--ui-smoke" => ux_smoke = true,
+            "--rig-workflow-smoke" => rig_workflow_smoke = true,
             "--body-smoke" => body_smoke = true,
             "--clock-smoke" => clock_smoke = true,
             "--pause-cache-smoke" => pause_cache_smoke = true,
+            "--skin-smoke" => skin_smoke = true,
+            "--squat-smoke" => squat_smoke = true,
+            "--world-walk" => world_walk = Some(true),
+            "--in-place" => world_walk = Some(false),
+            "--camera-view" => {
+                let v = args.next().ok_or("missing --camera-view")?;
+                if !["orbit", "level", "top", "front", "side"].contains(&v.as_str()) {
+                    return Err("--camera-view must be orbit, level, top, front or side".into());
+                }
+                camera_view = Some(v);
+            }
+            "--motion" => {
+                startup_motion = Some(match args.next().as_deref() {
+                    Some("stand") => BodyMotion::Stand,
+                    Some("walk") => BodyMotion::Walk,
+                    Some("jump") => BodyMotion::Jump,
+                    Some("squat" | "barbell-squat") => BodyMotion::BarbellSquat,
+                    _ => return Err("--motion must be stand, walk, jump or squat".into()),
+                });
+            }
+            "--pose-correctives" => pose_correctives = true,
+            "--regional-skin-detail" => regional_skin_detail = true,
             "--camera-smoke" => camera_smoke = true,
             "--tool-macro" => tool_macro = true,
             "--tool-smoke" => {
@@ -889,6 +1043,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let page = args.next().ok_or("missing --ui-page")?;
                 if ![
                     "character",
+                    "rig",
+                    "cloth",
                     "body",
                     "tools",
                     "tissue",
@@ -1056,6 +1212,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
             }
             "--retarget" => retarget = true,
+            "--stockings" => stockings = true,
+            "--stocking-drag-smoke" => {
+                stocking_test = true;
+                stockings = true;
+                calf = true;
+            }
+            "--source-bones" => bones = true,
+            "--calf" => {
+                stockings = true;
+                calf = true;
+            }
             "--portrait" => portrait = true,
             "--cloth-smoke" => {
                 cloth_smoke = true;
@@ -1313,6 +1480,159 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into(),
         );
     }
+    if regional_skin_detail && !matches!(asset, Asset::LegacyModel | Asset::LocalSample) {
+        return Err("--regional-skin-detail requires a prepared Local LocalAsset or LocalSample model with visible skin reference".into());
+    }
+    if skin_smoke {
+        if pose_correctives
+            || regional_skin_detail
+            || !matches!(asset, Asset::LegacyModel | Asset::LocalSample)
+            || pause_cache_smoke
+            || clock_smoke
+            || exercise
+            || ux_smoke
+            || camera_smoke
+            || body_smoke
+            || tool_smoke.is_some()
+            || physics_smoke
+            || sweep_smoke
+            || measured_smoke
+            || c2_smoke
+            || cloth_smoke
+            || compare
+            || portrait
+            || hair_motion_smoke
+            || hair_smoke
+            || ui_show_modes
+            || ui_page.is_some()
+            || wet_load != 0.
+        {
+            return Err("--skin-smoke requires the prepared Local LocalAsset or LocalSample model and no other GUI scenario".into());
+        }
+        if frames.is_some_and(|n| n < 54) {
+            return Err("--skin-smoke requires at least 54 frames".into());
+        }
+        frames = Some(frames.unwrap_or(56));
+    }
+    if startup_motion.is_some_and(|m| m == BodyMotion::BarbellSquat) && asset == Asset::Anatomy {
+        return Err("--motion squat is unavailable on the anatomical envelope; select a supported human binding".into());
+    }
+    if startup_motion.is_some()
+        && (squat_smoke
+            || skin_smoke
+            || pause_cache_smoke
+            || clock_smoke
+            || exercise
+            || ux_smoke
+            || camera_smoke
+            || body_smoke
+            || tool_smoke.is_some()
+            || physics_smoke
+            || sweep_smoke
+            || measured_smoke
+            || c2_smoke
+            || cloth_smoke
+            || hair_smoke
+            || hair_motion_smoke)
+    {
+        return Err(
+            "--motion is a startup motion selector, not combined with scripted GUI scenarios"
+                .into(),
+        );
+    }
+    if squat_smoke {
+        if asset != Asset::LocalSample
+            || skin_smoke
+            || pause_cache_smoke
+            || clock_smoke
+            || exercise
+            || ux_smoke
+            || camera_smoke
+            || body_smoke
+            || tool_smoke.is_some()
+            || physics_smoke
+            || sweep_smoke
+            || measured_smoke
+            || c2_smoke
+            || cloth_smoke
+            || hair_smoke
+            || hair_motion_smoke
+            || compare
+            || portrait
+            || overlay
+            || pose_correctives
+            || regional_skin_detail
+            || retarget
+            || ui_page.is_some()
+            || wet_load != 0.
+        {
+            return Err("--squat-smoke requires the prepared LocalSample local source and no other GUI scenario/visual opt-ins".into());
+        }
+        if frames.is_some_and(|n| n < 44) {
+            return Err("--squat-smoke requires at least 44 frames".into());
+        }
+        frames = Some(frames.unwrap_or(48));
+    }
+    if rig_workflow_smoke {
+        if asset != Asset::LocalSample
+            || stocking_test
+            || stockings
+            || bones
+            || startup_motion.is_some()
+            || ui_page.is_some()
+            || compare
+            || ux_smoke
+            || exercise
+            || camera_smoke
+            || skin_smoke
+            || squat_smoke
+            || clock_smoke
+            || body_smoke
+            || tool_smoke.is_some()
+            || cloth_smoke
+            || pause_cache_smoke
+            || physics_smoke
+            || sweep_smoke
+            || c2_smoke
+            || measured_smoke
+        {
+            return Err("--rig-workflow-smoke requires the prepared LocalSample binding and no other GUI scenario".into());
+        }
+        if frames.is_some_and(|n| n < 88) {
+            return Err("--rig-workflow-smoke requires at least 88 frames".into());
+        }
+        frames = Some(frames.unwrap_or(90));
+    }
+    if rig_workflow_smoke {
+        eprintln!("rig_workflow startup scene: editor_bytes={} scene_bytes={} actor_bytes={} mounted_bytes={}",
+            std::mem::size_of::<Editor>(),std::mem::size_of::<Scene>(),
+            std::mem::size_of::<rabbit_lab::local_asset_full::LocalLocalAsset>(),
+            std::mem::size_of::<rabbit_lab::local_asset_full::knit::MountedKnit>());
+    }
+    let deterministic = ux_smoke
+        || camera_smoke
+        || body_smoke
+        || skin_smoke
+        || squat_smoke
+        || rig_workflow_smoke
+        || stocking_test
+        || clock_smoke
+        || exercise
+        || pause_cache_smoke
+        || tool_smoke.is_some()
+        || physics_smoke
+        || sweep_smoke
+        || c2_smoke
+        || measured_smoke
+        || cloth_smoke
+        || hair_smoke
+        || hair_motion_smoke;
+    if world_walk == Some(true) && deterministic {
+        return Err("--world-walk is a scene playback option, not combined with deterministic solver/UI scenarios".into());
+    }
+    if world_walk == Some(true) && !asset.is_local() {
+        return Err("--world-walk requires a local character".into());
+    }
     let mut editor = Editor::new(
         frames,
         asset,
@@ -1322,6 +1642,71 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .map_err(|e| e.to_string())?;
     editor.clock_smoke = clock_smoke;
+    let route_enabled = editor.scene.asset.is_local() && world_walk.unwrap_or(!deterministic);
+    editor
+        .scene
+        .set_walk_route(route_enabled)
+        .map_err(|e| e.to_string())?;
+    if route_enabled && editor.running && editor.scene.p.motion == BodyMotion::Walk {
+        editor.camera.frame_route();
+    }
+    if rig_workflow_smoke {
+        eprintln!("rig_workflow scene constructed");
+        editor.rig_ui.workflow_smoke = true;
+        editor.activate_retarget();
+        editor.set_playback_running(false);
+        eprintln!("rig_workflow retarget prepared");
+    }
+    if let Some(motion) = startup_motion {
+        editor
+            .choose_motion(
+                motion,
+                match motion {
+                    BodyMotion::Stand => "Stand",
+                    BodyMotion::Walk => "Walk",
+                    BodyMotion::Jump => "Jump",
+                    BodyMotion::BarbellSquat => "Barbell squat",
+                },
+            )
+            .map_err(|e| format!("--motion: {e}"))?;
+    }
+    if squat_smoke {
+        editor
+            .motion_support(BodyMotion::BarbellSquat)
+            .map_err(|e| format!("--squat-smoke: {e}"))?;
+        editor.squat_smoke = Some(Default::default());
+        editor.panels.inspector = true;
+        editor.panels.inspector_tab = 0;
+    }
+    if pose_correctives {
+        editor
+            .scene
+            .set_pose_correctives_enabled(true)
+            .map_err(|e| format!("--pose-correctives: {e}"))?;
+    }
+    if regional_skin_detail {
+        editor
+            .scene
+            .set_regional_skin_detail_enabled(true)
+            .map_err(|e| format!("--regional-skin-detail: {e}"))?;
+    }
+    if skin_smoke {
+        if !editor.scene.pose_correctives_available()
+            || !editor.scene.regional_skin_detail_available()
+        {
+            return Err(
+                "Both visual enhancements require actual supported model bindings for --skin-smoke"
+                    .into(),
+            );
+        }
+        editor.skin_smoke = Some(Default::default());
+        editor.seed_skin_smoke_pose().map_err(|e| e.to_string())?;
+        editor.panels.inspector = true;
+        editor.panels.inspector_tab = 1;
+        editor.panels.material_tab = 0;
+        editor.skin_smoke_focus_knee();
+        editor.render_options.channel = rabbit_render::MaterialChannel::WorldNormal;
+    }
     if pause_cache_smoke {
         editor.pause_cache_smoke = Some(Default::default());
         editor.activate_retarget();
@@ -1364,6 +1749,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if portrait && editor.scene.asset.is_local() {
         editor.scene.head_view = true;
     }
+    let peak = std::rc::Rc::new(std::cell::Cell::new(0.0_f32));
+    if stocking_test {
+        if frames.unwrap_or_default() < 100 {
+            return Err("--stocking-drag-smoke requires --frames 100 or more".into());
+        }
+        editor.rig_ui.smoke = Some(peak.clone());
+    }
+    if stockings || bones {
+        if editor
+            .scene
+            .actor()
+            .and_then(|a| a.source_joints())
+            .is_none()
+        {
+            return Err("select --asset local_sample with its verified 52-joint packet".into());
+        }
+        if stockings {
+            editor
+                .scene
+                .enable_stockings(true)
+                .map_err(|e| e.to_string())?;
+            editor.cloth_ui.pull_armed = true;
+            editor.panels.inspector = true;
+            editor.panels.inspector_tab = 7;
+            if stocking_test {
+                editor.set_playback_running(false);
+                editor.cloth_ui.start();
+            }
+        }
+        if calf {
+            editor.focus_calf();
+        }
+    }
     let capture_receipt = capture::CaptureReceipt::new(screenshot.clone());
     editor.capture_receipt = capture_receipt.clone();
     editor.screenshot = screenshot;
@@ -1394,11 +1812,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         editor.lab.result_tab = 1;
     }
     editor.panels.set_overlay(overlay);
+    if bones {
+        editor.rig_ui.source_overlay = true;
+        if !stockings && ui_page.is_none() {
+            editor.panels.inspector_tab = 6;
+        }
+    }
     if let Some(page) = ui_page {
         editor.panels.start_page(&page);
     }
     if body_smoke {
         editor.open_body();
+    }
+    if let Some(view) = camera_view.as_deref() {
+        use camera_rig::OrbitLock;
+        match view {
+            "level" => editor.camera.set_view(OrbitLock::Level),
+            "top" => editor.camera.set_view(OrbitLock::Top),
+            "front" => editor.camera.axis_view(0.),
+            "side" => editor.camera.axis_view(std::f32::consts::FRAC_PI_2),
+            _ => editor.camera.set_view(OrbitLock::Free),
+        }
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1407,15 +1841,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
+    if rig_workflow_smoke {
+        eprintln!("rig_workflow native begin");
+    }
     eframe::run_native(
         "RabbitEngine | Editor",
         options,
         Box::new(move |cc| {
+            if editor.rig_ui.workflow_smoke {
+                eprintln!("rig_workflow native app creation");
+            }
             workspace::configure(&cc.egui_ctx);
             cc.egui_ctx.set_zoom_factor(ui_scale);
             Ok(Box::new(editor))
         }),
     )?;
     capture_receipt.verify()?;
+    if stocking_test {
+        println!("main_viewport_grip_peak_mm={}", peak.get());
+        if peak.get() < 48. {
+            return Err("main viewport failed to pick or pull the stocking".into());
+        }
+    }
     Ok(())
 }

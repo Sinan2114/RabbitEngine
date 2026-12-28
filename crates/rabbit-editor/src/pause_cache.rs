@@ -25,6 +25,7 @@ pub(crate) struct PrimaryKey {
     diffusion: bool,
     param_shadows: bool,
     diagnostic: bool,
+    pose_correctives: bool,
     acceleration: [f64; 3],
     compare: bool,
 }
@@ -41,15 +42,18 @@ impl PrimaryKey {
                 editor.camera.pose,
                 editor.scene.floor_visible(),
                 editor.render_options,
+                editor.scene.placement(),
+                editor.scene.renderer().dimensions(),
             ),
-            width: p.width,
-            height: p.height,
+            width: editor.scene.renderer().dimensions().0,
+            height: editor.scene.renderer().dimensions().1,
             detail: p.detail,
             motion: p.motion,
             equipment: p.equipment,
             diffusion: p.skin_diffusion,
             param_shadows: p.shadows,
             diagnostic: p.diagnostic,
+            pose_correctives: p.pose_correctives,
             acceleration: p.external_accel_m_s2,
             compare: editor.compare,
         }
@@ -66,6 +70,7 @@ pub(crate) struct Smoke {
     ticks: u64,
     base_pose: Option<CameraPose>,
     base_hash: u64,
+    framebuffer: (u32, u32),
 }
 impl Default for Smoke {
     fn default() -> Self {
@@ -77,6 +82,7 @@ impl Default for Smoke {
             ticks: 0,
             base_pose: None,
             base_hash: 0,
+            framebuffer: (0, 0),
         }
     }
 }
@@ -115,9 +121,22 @@ impl Editor {
             }
             1 => {
                 s.expect_render(self, "initial");
-                s.idle = Some(Instant::now());
                 s.ticks = self.completed_ticks;
-                s.phase = 2;
+                s.framebuffer = self.scene.renderer().dimensions();
+                s.phase = 22;
+            }
+            22 => {
+                let size = self.scene.renderer().dimensions();
+                if size != s.framebuffer {
+                    s.expect_render(self, "initial viewport resize");
+                } else {
+                    s.expect_idle(self, "initial viewport settling");
+                }
+                s.framebuffer = size;
+                if !self.viewport_sizing.pending(size) {
+                    s.idle = Some(Instant::now());
+                    s.phase = 2;
+                }
             }
             2 => {
                 s.expect_idle(self, "quiet");
@@ -205,10 +224,23 @@ impl Editor {
                 s.expect_render(self, "Compare enabled");
                 assert!(self.texture.is_some() && self.compare_texture.is_some());
                 assert_ne!(self.secondary_counts.captures, 0);
-                if let Some(path) = self.screenshot.take() {
-                    self.capture_ui(ctx, path);
+                s.framebuffer = self.scene.renderer().dimensions();
+                s.phase = 23;
+            }
+            23 => {
+                let size = self.scene.renderer().dimensions();
+                if size != s.framebuffer {
+                    s.expect_render(self, "Compare aspect resize");
+                } else {
+                    s.expect_idle(self, "Compare aspect settling");
                 }
-                s.phase = 19;
+                s.framebuffer = size;
+                if !self.viewport_sizing.pending(size) {
+                    if let Some(path) = self.screenshot.take() {
+                        self.capture_ui(ctx, path);
+                    }
+                    s.phase = 19;
+                }
             }
             19 => {
                 s.expect_idle(self, "Compare stable primary");

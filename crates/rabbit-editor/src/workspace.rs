@@ -3,7 +3,7 @@ use super::{
     scene::{Asset, Scene},
     Editor,
 };
-use crate::camera_rig::{plane_point, project};
+use crate::camera_rig::{plane_point, project, OrbitLock};
 use crate::field_guide::{hint, Field};
 use crate::ux_smoke::Tag;
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
@@ -40,7 +40,7 @@ pub(crate) struct Panels {
     pub(super) skeleton: bool,
     pub(super) body_reference_toggle: bool,
     pub(super) attachment_overlay: bool,
-    joint_labels: bool,
+    pub(super) joint_labels: bool,
 
     auto_scroll: bool,
     zone_filter: String,
@@ -54,6 +54,8 @@ impl Panels {
             "character" => self.inspector_tab = 0,
             "body" => self.inspector_tab = 4,
             "tools" => self.inspector_tab = 5,
+            "rig" => self.inspector_tab = 6,
+            "cloth" => self.inspector_tab = 7,
             "tissue" => self.inspector_tab = 1,
             "experiments" => self.open_physics(),
             _ => {
@@ -261,14 +263,31 @@ impl Editor {
         }
         self.clear_body_reference();
         let p = Scene::params_for_asset(asset, self.scene.p.clone());
-        match Scene::new(asset, p, asset == Asset::Cc0) {
+        let route_enabled = asset.is_local()
+            && if self.scene.asset.is_local() {
+                self.scene.walk_route.enabled()
+            } else {
+                !self.ux_smoke && !self.camera_smoke
+            };
+        match Scene::new(asset, p, asset == Asset::Cc0).and_then(|mut s| {
+            s.set_walk_route(route_enabled)?;
+            Ok(s)
+        }) {
             Ok(s) => {
+                self.release_fabric_grip();
+                self.cloth_ui.reset_episode();
+                self.cloth_ui.pull_armed = false;
+                self.rig_ui.source_overlay = false;
                 self.scene = s;
+                self.viewport_sizing.invalidate();
+                self.camera.follow_actor = false;
                 self.scene_generation += 1;
                 self.timings.gpu_ms = None;
                 self.timings.gpu_sample_frame = None;
                 self.timings.gpu_sample_scene = None;
                 self.tool_ui = Default::default();
+                self.squat_targets = false;
+                self.squat_show_rig = false;
                 self.body_editor.reset_binding(
                     self.scene.asset,
                     &self.scene.bound_profile_id,
@@ -296,6 +315,8 @@ impl Editor {
     fn source_pose(&mut self) {
         self.cancel_lab();
         if self.scene.asset.is_local() {
+            self.release_fabric_grip();
+            self.cloth_ui.reset_episode();
             self.scene.source_pose();
             self.set_playback_running(false);
             self.discard_clock_carry();
@@ -310,6 +331,7 @@ impl Editor {
         self.set_playback_running(!self.running);
     }
     pub(super) fn single_step(&mut self) {
+        self.cloth_ui.stop();
         self.activate_retarget();
         self.set_playback_running(false);
         self.discard_clock_carry();
@@ -378,7 +400,7 @@ impl Editor {
         self.scene.head_view = false;
         let h = self.scene.rig().anatomy().body.height_m as f32;
         let pelvis = self.scene.rig().joints()[0];
-        let center = [pelvis[0], h * 0.49, pelvis[2]];
+        let center = self.scene.world_point([pelvis[0], h * 0.49, pelvis[2]]);
         self.camera.home(h, center);
     }
     pub(super) fn frame_target(&mut self) {
@@ -396,18 +418,20 @@ impl Editor {
             let h = self.scene.rig().anatomy().body.height_m as f32;
             let pelvis = self.scene.rig().joints()[0];
             self.scene.head_view = false;
-            self.camera.frame_body(h, [pelvis[0], h * 0.49, pelvis[2]]);
+            self.camera
+                .frame_body(h, self.scene.world_point([pelvis[0], h * 0.49, pelvis[2]]));
         }
     }
     pub(crate) fn sync_camera_mode(&mut self) {
         if self.scene.head_view != self.camera.head_mode {
             if self.scene.head_view {
-                let head = self.scene.rig().joints()[4];
+                let head = self.scene.world_point(self.scene.rig().joints()[4]);
                 self.camera.begin_portrait(head);
             } else if !self.camera.end_portrait() {
                 let h = self.scene.rig().anatomy().body.height_m as f32;
                 let pelvis = self.scene.rig().joints()[0];
-                self.camera.frame_body(h, [pelvis[0], h * 0.49, pelvis[2]]);
+                self.camera
+                    .frame_body(h, self.scene.world_point([pelvis[0], h * 0.49, pelvis[2]]));
             }
         }
     }
@@ -504,7 +528,15 @@ impl Editor {
         if self.panels.finder || ctx.egui_wants_keyboard_input() {
             return;
         }
-        if self.camera.fly && self.camera.nav_focus {
+        let in_view = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| {
+            self.camera
+                .nav_rects
+                .iter()
+                .flatten()
+                .any(|r| r.contains(pos))
+        });
+        let navigating = self.camera.fly && self.camera.nav_focus && in_view;
+        if navigating {
             self.camera.navigate(ctx, ctx.input(|i| i.stable_dt));
         }
         let (play, step, reset, focus, debug, capture) = ctx.input(|i| {
@@ -513,7 +545,7 @@ impl Editor {
                 i.key_pressed(egui::Key::Period),
                 i.key_pressed(egui::Key::R),
                 i.key_pressed(egui::Key::F),
-                i.key_pressed(egui::Key::D) && !(self.camera.fly && self.camera.nav_focus),
+                i.key_pressed(egui::Key::D) && !navigating,
                 i.key_pressed(egui::Key::F12),
             )
         });
@@ -547,10 +579,27 @@ impl Editor {
             2 => "Materials & view",
             4 => "Body Editor",
             5 => "Contact instruments",
+            6 => "Source rig & IK",
+            7 => "Cloth",
             _ => "Experiments",
         };
         heading(ui, name);
         ui.add_space(5.);
+        if matches!(self.panels.inspector_tab, 6 | 7) && self.lab.active() {
+            ui.colored_label(
+                WARN,
+                "Finish the active experiment before editing rig or cloth.",
+            );
+            return;
+        }
+        if self.panels.inspector_tab == 6 {
+            self.rig_inspector(ui);
+            return;
+        }
+        if self.panels.inspector_tab == 7 {
+            self.cloth_inspector(ui);
+            return;
+        }
         if self.panels.inspector_tab == 5 {
             self.tool_inspector(ui);
             return;
@@ -608,49 +657,14 @@ impl Editor {
                     },
                 );
             });
-            if self.scene.cloth_available() {
-                ui.separator();
-                ui.strong("Cloth · XPBD top");
-                let mut enabled = self.scene.cloth_enabled();
-                if ui.checkbox(&mut enabled,"Realtime cloth dynamics").on_hover_text("Actual physics on the current LocalSample top, with stitched mesh, collar/cuff pins and moving source-body contact samples. Source pose remains authored.").changed() {
-                    let result=self.scene.set_cloth_enabled(enabled);
-                    self.handle(result,"Cloth dynamics updated");
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Rig & IK…").clicked() {
+                    self.panels.inspector_tab = 6;
                 }
-                let stats = self.scene.cloth_info();
-                if enabled {
-                    if let Some(version) = stats["packet_version"].as_str() {
-                        ui.small(format!(
-                            "{} · {} soft anchors · {:.1}% peak stretch",
-                            version,
-                            stats["soft_anchors"].as_u64().unwrap_or(0),
-                            100. * stats["max_tensile_strain"].as_f64().unwrap_or(0.)
-                        ));
-                    }
+                if ui.button("Cloth…").clicked() {
+                    self.panels.inspector_tab = 7;
                 }
-                let ms = stats["step_ms"].as_f64().unwrap_or(0.);
-                let apply = stats["render_apply_ms"].as_f64().unwrap_or(0.);
-                ui.small(format!(
-                    "{} particles · {:.2} ms / step · {:.2} ms render transfer",
-                    stats["particles"].as_u64().unwrap_or(0),
-                    ms,
-                    apply
-                ));
-                ui.small(format!(
-                    "{} contacts · {:.2} mm max residual · {:.1}% RMS edge strain",
-                    stats["active_contacts"].as_u64().unwrap_or(0),
-                    stats["fine_penetration_after_m"].as_f64().unwrap_or(0.) * 1000.,
-                    stats["rms_edge_strain"].as_f64().unwrap_or(0.) * 100.
-                ));
-                ui.horizontal(|ui| {
-                    if ui.button("Cloth displacement").clicked() {
-                        self.render_options.channel = MaterialChannel::ClothDisplacement;
-                    }
-                    if ui.button("Lit").clicked() {
-                        self.render_options.channel = MaterialChannel::Lit;
-                    }
-                });
-                ui.small("Top only. Local moving tangent-plane collisions; not full cloth CCD.");
-            }
+            });
             ui.separator();
         }
         if self.panels.inspector_tab == 3 {
@@ -702,28 +716,40 @@ impl Editor {
                             (BodyMotion::Stand, "Stand"),
                             (BodyMotion::Walk, "Walk"),
                             (BodyMotion::Jump, "Jump"),
+                            (BodyMotion::BarbellSquat,"Squat"),
                         ] {
-                            if crate::ux_smoke::tag(ui.selectable_label(self.scene.retarget&&self.scene.p.motion==m,label),label).clicked()
-                            {
-                                self.activate_retarget();
-                                self.set_playback_running(true);
-                                self.scene.p.motion = m;
-                                self.log(false, format!("Motion: {label}"));
+                            let available=self.motion_support(m);
+                            let mut response=ui.add_enabled_ui(available.is_ok(),|ui|
+                                ui.selectable_label(self.scene.retarget&&self.scene.p.motion==m,label)
+                            ).inner;
+                            if let Err(reason)=available {
+                                response=response.on_disabled_hover_text(reason);
+                            } else if m==BodyMotion::BarbellSquat {
+                                response=response.on_hover_text("Barbell squat · actual planted foot and virtual grip IK; fixed 4 s cycle.");
+                            }
+                            if crate::ux_smoke::tag(response,label).clicked(){
+                                if let Err(e)=self.choose_motion(m,label){self.log(true,format!("Motion unavailable: {e}"));}
                             }
                         }
                     });
+                    if self.scene.p.motion!=BodyMotion::BarbellSquat {
+                        if let Err(reason)=self.motion_support(BodyMotion::BarbellSquat) {
+                            ui.weak(reason);
+                        }
+                    }
                     ui.add(egui::Slider::new(&mut self.speed, 0.25..=2.).text("Speed ×"))
                         .on_hover_text(
                             "Simulation time relative to real time; budget-limited catch-up",
                         );
                     ui.add_space(4.);
                     if self.scene.p.motion==BodyMotion::Walk{
+                        self.world_walk_controls(ui);
                         let old=self.scene.rig().walk_frequency_hz();let mut hz=old;
                         ui.horizontal(|ui|{
                             ui.label("Walk cadence");
                             ui.add(egui::Button::new("?").frame_when_inactive(false)).on_hover_ui(|ui|{
                                 ui.set_max_width(235.);ui.strong("Gait cadence");
-                                ui.label("Stride cycles per second. One cycle contains two steps. 0.9 Hz = 108 steps/min; 1.1 Hz = 132 steps/min. Actual in-place solver gait timing, not a direct tissue gain or world-space speed.");
+                                ui.label("Stride cycles per second. One cycle contains two steps. 0.9 Hz = 108 steps/min; 1.1 Hz = 132 steps/min. Actual local solver gait timing; Roam estimates world speed from support motion, not a direct tissue gain.");
                             });
                             ui.weak(format!("{:.0} steps/min",hz*120.));
                         });
@@ -733,6 +759,7 @@ impl Editor {
                         });
                         if hz!=old{let result=self.scene.rig_mut().set_walk_frequency_hz(hz);if let Err(e)=result{self.log(true,e.to_string());}}
                     }
+                    self.squat_controls(ui);
                     ui.label("Support");
                     let mut eq = self.scene.p.equipment;
                     ui.horizontal(|ui| {
@@ -748,7 +775,7 @@ impl Editor {
             egui::CollapsingHeader::new("External acceleration")
                 .default_open(false)
                 .show(ui, |ui| {
-                    muted(ui, "World-space driver · m/s²");
+                    muted(ui, "Actor-local driver · m/s²");
                     let mut a = self.acceleration;
                     for (i, label) in ["X · lateral", "Y · up", "Z · forward"].iter().enumerate()
                     {
@@ -835,6 +862,7 @@ impl Editor {
                     }
                 });
             ui.separator();
+            self.pose_corrective_controls(ui);
         }
         if self.panels.inspector_tab == 2 {
             ui.horizontal_wrapped(|ui| {
@@ -940,11 +968,14 @@ impl Editor {
             }
             if tab == 0 {
                 ui.checkbox(&mut self.render_options.micro_normal, "Micro normals");
+                self.regional_skin_controls(ui);
                 ui.checkbox(&mut self.render_options.shadows, "Key shadow map");
                 ui.add_enabled(
                     !matches!(self.scene.asset, Asset::Anatomy | Asset::LegacyModelNeutral),
                     egui::Checkbox::new(&mut self.scene.p.skin_diffusion, "Skin diffusion"),
                 );
+                self.body_scattering_control(ui);
+                self.directional_fabric_control(ui);
                 let mut diagnostic = self.scene.p.diagnostic;
                 if ui.add_enabled(self.scene.asset==Asset::Cc0,egui::Checkbox::new(&mut diagnostic,"CC0 tissue heatmap")).on_hover_text("For LocalAsset or the anatomical envelope use the viewport mode selector: Tissue transfer. Choose Lit for regular shading.").changed() {
                         let r = self.scene.toggle_diagnostic();
@@ -995,7 +1026,7 @@ impl Editor {
                 }
                 ui.add_enabled(
                     self.scene.retarget,
-                    egui::Checkbox::new(&mut self.panels.skeleton, "Solver skeleton"),
+                    egui::Checkbox::new(&mut self.panels.skeleton, "Canonical joints"),
                 )
                 .on_hover_text("Overlay of actual solver joint positions; not mesh skinning bones");
                 ui.add_enabled(
@@ -1003,7 +1034,11 @@ impl Editor {
                     egui::Checkbox::new(&mut self.panels.zone_probes, "Zone anchor probes"),
                 )
                 .on_hover_text("Click a real projected solver anchor to inspect the zone");
-                if self.panels.skeleton && self.scene.retarget {
+                ui.add_enabled(
+                    self.scene.actor().and_then(|a| a.source_joints()).is_some(),
+                    egui::Checkbox::new(&mut self.rig_ui.source_overlay, "Imported bones"),
+                );
+                if (self.panels.skeleton && self.scene.retarget) || self.rig_ui.source_overlay {
                     ui.checkbox(&mut self.panels.joint_labels, "Joint labels");
                 }
                 self.camera.inspector(ui);
@@ -1348,12 +1383,57 @@ impl Editor {
                 });
         }
     }
+    fn world_walk_controls(&mut self, ui: &mut egui::Ui) {
+        let enabled = self.scene.walk_route.enabled();
+        ui.label("Walk placement");
+        ui.add_enabled_ui(self.scene.asset.is_local()&&!self.lab.active(),|ui|{
+            ui.horizontal_wrapped(|ui|{
+                if crate::ux_smoke::tag(ui.selectable_label(!enabled,"In place"),"walk-in-place").on_hover_text("Keep the actor's current world position; use this for controlled local solver tests.").clicked()&&enabled {
+                    let result=self.scene.set_walk_route(false);self.handle(result,"In-place walk");
+                }
+                if crate::ux_smoke::tag(ui.selectable_label(enabled,"Roam scene"),"walk-roam").on_hover_text("Follow a bounded studio route using actual ankle/toe support motion; scene pose is really translated and rotated on the GPU.").clicked()&&!enabled {
+                    let result=self.scene.set_walk_route(true);
+                    self.handle(result,"World walking enabled");
+                    self.scene.head_view=false;
+                    self.camera.frame_route();
+                }
+            });
+            ui.horizontal_wrapped(|ui|{
+                if ui.button("Frame route").clicked(){self.scene.head_view=false;self.camera.frame_route();}
+                if ui.small_button("Reset position").on_hover_text("Return the stage placement to its origin without advancing the body.").clicked(){
+                    let old=self.scene.placement();
+                    let result=self.scene.reset_walk_position();
+                    self.handle(result,"World position reset");
+                    self.camera.actor_placed(old,self.scene.placement());
+                    if self.camera.follow_actor{self.frame_target();}
+                }
+            });
+        }).response.on_disabled_hover_text("World route needs a local model and is frozen during physics experiments.");
+        if self.scene.asset.is_local() && enabled {
+            let d = self.scene.walk_route.diagnostics();
+            let p = self.scene.placement().translation_m;
+            ui.small(format!("Route · X {:+.2} / Z {:+.2} m", p[0], p[2]));
+            ui.small(format!(
+                "{:.2} m travelled · {:.2} m/s",
+                d.distance_m,
+                if self.running { d.speed_m_s } else { 0. }
+            ));
+            egui::CollapsingHeader::new("Placement readings").show(ui,|ui|{
+                ui.monospace(format!("Support proxy slip {:.2} mm",1000.*d.support_slip_max_m));
+                ui.small(format!("Stable support points: {} · rejected cuts: {}",d.stable_support_count,d.rejected_steps));
+                ui.weak("Fixed-tick actor-local solver plus a scene XZ / yaw transform. No collision avoidance or extra inertial forces; approximate support-point lock.");
+            });
+        } else if !self.scene.asset.is_local() {
+            ui.small("World route requires a local character with actual ground support.");
+        }
+    }
+
     fn viewport(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.add_space(6.);
             ui.label(RichText::new(self.scene.asset.label()).strong());
-            if ui
-                .toggle_value(&mut self.compare, "Compare")
+            if crate::ux_smoke::tag(ui
+                .toggle_value(&mut self.compare, "Compare"),"compare toggle")
                 .on_hover_text("Two live passes · shared camera and solver tick")
                 .clicked()
                 && self.compare
@@ -1365,17 +1445,21 @@ impl Editor {
             ui.menu_button("Overlays", |ui| {
                 ui.checkbox(&mut self.panels.attachment_overlay,"Attachment constraints").on_hover_text("Six hypothetical regional anchor supports. Enable regional constraints in Tissue diagnostics to display.");
                 ui.add_enabled_ui(self.scene.retarget, |ui| {
-                    ui.checkbox(&mut self.panels.skeleton, "Solver skeleton")
-                        .on_hover_text("Actual joints; not the visual mesh skinning bones.");
-                    ui.add_enabled(
-                        self.panels.skeleton,
-                        egui::Checkbox::new(&mut self.panels.joint_labels, "Joint names"),
-                    );
+                    ui.checkbox(&mut self.panels.skeleton, "Canonical joints")
+                        .on_hover_text("21 solver joint landmarks; not imported visual skinning bones.");
                     ui.checkbox(&mut self.panels.zone_probes, "Tissue zone anchors")
                         .on_hover_text("Click a projected anchor to select a tissue zone.");
                 });
+                ui.add_enabled(
+                    self.scene.actor().and_then(|a| a.source_joints()).is_some(),
+                    egui::Checkbox::new(&mut self.rig_ui.source_overlay, "Imported bones"),
+                ).on_hover_text("Actual imported skinning hierarchy.");
+                ui.add_enabled(
+                    self.panels.skeleton || self.rig_ui.source_overlay,
+                    egui::Checkbox::new(&mut self.panels.joint_labels, "Joint names"),
+                );
                 if !self.scene.retarget {
-                    ui.weak("Play activates solver overlays.");
+                    ui.weak("Play activates canonical solver overlays.");
                 }
                 if ui.button("Open solver readings").clicked() {
                     self.panels.debug = true;
@@ -1393,11 +1477,31 @@ impl Editor {
             });
             let ground=self.scene.floor_visible();let mut show=ground;
             if ui.add_enabled(self.scene.asset.is_local(),egui::Checkbox::new(&mut show,"Ground")).on_hover_text("Actual world-space grid at ground level.").changed(){let r=self.scene.set_floor_visible(show);self.handle(r,"Ground visibility updated");}
-            let nav=crate::ux_smoke::tag(ui.toggle_value(&mut self.camera.fly,"Navigate"),"camera nav").on_hover_text("WASD move across ground; Q/E elevation; Shift faster. Right drag looks from the eye. Esc exits.");if nav.clicked(){self.camera.nav_focus=true;nav.surrender_focus();}
+            let lock=self.camera.lock;
+            let view_menu=ui.menu_button(format!("View: {}",lock.label()),|ui|{
+                for (m,name) in [(OrbitLock::Free,"Free orbit"),(OrbitLock::Level,"Level turntable"),(OrbitLock::Top,"Top view")]{
+                    if crate::ux_smoke::tag(ui.selectable_label(lock==m,name),name).clicked(){self.camera.set_view(m);ui.close();}
+                }
+                ui.separator();
+                if ui.button("Front").clicked(){self.camera.axis_view(0.);ui.close();}
+                if ui.button("Side").clicked(){self.camera.axis_view(std::f32::consts::FRAC_PI_2);ui.close();}
+            });
+            crate::ux_smoke::tag(view_menu.response,"camera-view-menu").on_hover_text("Exact orthographic views. Level locks tilt, Top looks vertically down; drag horizontally to rotate.");
+            let nav=crate::ux_smoke::tag(ui.toggle_value(&mut self.camera.fly,"Navigate"),"camera nav").on_hover_text("WASD translate across ground; Q/E elevation; Shift faster. Right-drag orbits; Esc releases navigation.");if nav.clicked(){self.camera.nav_focus=true;nav.surrender_focus();}
+            if self.scene.asset.is_local() && self.scene.walk_route.enabled(){
+                let old=self.camera.follow_actor;
+                if crate::ux_smoke::tag(ui.toggle_value(&mut self.camera.follow_actor,"Track"),"camera-track").on_hover_text("Optional root follow; actual actor still walks on the fixed world floor. Turn off to watch motion from a fixed camera.").changed()&&self.camera.follow_actor&&!old&&self.camera.focus_label=="Route"{
+                    self.frame_target();
+                }
+                if ui.button("Stage").on_hover_text("Frame the entire roaming route").clicked(){self.scene.head_view=false;self.camera.frame_route();}
+            }
             ui.add(egui::Button::new("?").frame_when_inactive(false)).on_hover_ui(|ui|{
-                ui.set_max_width(272.);ui.strong("Viewport navigation");
-                ui.label("Wheel: orthographic magnification around the pointer. Right drag: orbit. Middle drag: world pan. Double-click visible mesh: focus. F frames selection, Home restores full body. In Navigate mode use WASD and Q/E, Shift faster; Esc leaves.");
-                ui.label(format!("Span {:.3} m. Pivot [{:.2}, {:.2}, {:.2}] m",self.camera.pose.span,self.camera.pose.pivot[0],self.camera.pose.pivot[1],self.camera.pose.pivot[2]));
+                ui.set_max_width(310.);ui.strong("Viewport navigation");
+                ui.label("Wheel: smooth zoom under cursor. Alt+Wheel: zoom around center. Right-drag: orbit; middle-drag: pan. Double-click actual surface: focus, F frames it, Home frames actor. Level locks horizon; Top is overhead. Navigate: WASD, Q/E, Shift; Esc exits.");
+                let c=self.camera.pose.camera();
+                let (w,h)=self.scene.renderer().dimensions();
+                ui.label(format!("Ortho span {:.3} m · actual {}×{} pixels",c.vertical_span_m,w,h));
+                ui.label(format!("Pivot [{:.2}, {:.2}, {:.2}] m",self.camera.pose.pivot[0],self.camera.pose.pivot[1],self.camera.pose.pivot[2]));
             });
             ui.weak(format!("Ortho {:.2} m",self.camera.pose.span));
             if ui
@@ -1445,6 +1549,7 @@ impl Editor {
             ui.colored_label(WARN, "Last valid frame — scene render failed; see Console.");
         }
         self.camera.nav_focus = false;
+        self.camera.nav_rects = [None, None];
         if !self.compare {
             self.view_pane(ui, false);
             return;
@@ -1476,6 +1581,7 @@ impl Editor {
         } else {
             &mut self.render_options.channel
         };
+        let header_start = ui.cursor().min.y;
         ui.horizontal_wrapped(|ui| {
             ui.add_space(5.);
             if self.compare {
@@ -1502,12 +1608,32 @@ impl Editor {
             }
             crate::view_modes::legend(ui, *c);
         });
+        if self.compare {
+            let used = ui.cursor().min.y - header_start;
+            ui.add_space((48. - used).max(0.));
+        }
         let (rect, response) = ui.allocate_exact_size(
             ui.available_size().max(Vec2::splat(1.)),
             egui::Sense::click_and_drag(),
         );
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 3., CANVAS);
+        if !other {
+            let high = self.camera.high_res_inspection
+                && !self.running
+                && !self.cloth_ui.fabric_running
+                && !self.compare
+                && self.camera.pose.span < 0.7;
+            let scale = if high { 1.75_f32.sqrt() } else { 1. };
+            self.viewport_sizing.observe(
+                [rect.width(), rect.height()],
+                ui.ctx().pixels_per_point(),
+                (
+                    (self.scene.p.width as f32 * scale) as u32,
+                    (self.scene.p.height as f32 * scale) as u32,
+                ),
+            );
+        }
         let texture = if other {
             self.compare_texture.clone()
         } else {
@@ -1519,7 +1645,9 @@ impl Editor {
                 .min(rect.height() / size.y)
                 .max(0.001);
             let img = egui::Rect::from_center_size(rect.center(), size * scale);
+            self.camera.nav_rects[usize::from(other)] = Some(img);
             let cam = self.rendered_camera;
+            let actor_cam = self.scene.local_camera(cam);
             crate::ux_smoke::record_rect(
                 ui.ctx(),
                 if other { "camera B" } else { "camera A" },
@@ -1528,7 +1656,7 @@ impl Editor {
             if !other && (self.camera_smoke || self.tool_smoke.is_some()) {
                 let js = self.scene.rig().joints();
                 let p = std::array::from_fn(|i| (js[18][i] + js[19][i]) * 0.5);
-                let pt = project(p, img, cam);
+                let pt = project(p, img, actor_cam);
                 crate::ux_smoke::record_rect(
                     ui.ctx(),
                     "camera focus point",
@@ -1541,6 +1669,13 @@ impl Editor {
                 egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
                 Color32::WHITE,
             );
+            if !other {
+                self.squat_target_overlay(&painter, img, actor_cam);
+                self.draw_rig_constraints(&painter, img, actor_cam);
+                if !self.rig_ui.source_overlay {
+                    self.squat_source_rig_overlay(&painter, img, actor_cam);
+                }
+            }
             let pointer = ui.input(|i| i.pointer.hover_pos());
             let inside = pointer.is_some_and(|p| img.contains(p));
             if inside && response.contains_pointer() {
@@ -1548,35 +1683,38 @@ impl Editor {
             }
             let delta = ui.input(|i| i.pointer.delta());
             let alt = ui.input(|i| i.modifiers.alt);
+            let pulling = !other && self.stocking_input(ui, &response, img, actor_cam, alt);
             if response.dragged_by(egui::PointerButton::Middle) {
                 self.camera.pan(delta, img);
             } else if response.dragged_by(egui::PointerButton::Secondary)
                 || response.dragged_by(egui::PointerButton::Primary)
+                    && !pulling
                     && (!self.tool_ui.picking || alt)
             {
                 self.camera.orbit(delta, self.camera.fly);
             }
             if inside && response.hovered() {
                 if let Some(pos) = pointer {
-                    self.camera
-                        .wheel(ui.input(|i| i.smooth_scroll_delta.y), img, pos);
+                    self.camera.wheel(
+                        ui.input(|i| crate::camera_rig::wheel_points(&i.raw.events, img.height())),
+                        img,
+                        if alt { img.center() } else { pos },
+                    );
                 }
             }
             let was_picking = self.tool_ui.picking;
             if let Some(pos) = response.interact_pointer_pos().filter(|p| img.contains(*p)) {
                 let u = (pos.x - img.left()) / img.width();
                 let v = (pos.y - img.top()) / img.height();
-                if response.double_clicked() {
-                    let hit = self.scene.pick_world(cam, u, v);
-                    let point = hit.unwrap_or_else(|| plane_point(cam, img, pos));
-                    self.camera.focus(
-                        point,
-                        if hit.is_some() {
-                            "Surface point"
-                        } else {
-                            "Focus plane"
-                        },
-                    );
+                if response.double_clicked()
+                    && !self.tool_ui.picking
+                    && !(self.panels.inspector_tab == 7 && self.cloth_ui.pull_armed && !alt)
+                {
+                    if let Some(point) = self.scene.pick_world(cam, u, v) {
+                        self.camera.focus_actor(point, "Surface point");
+                    } else {
+                        self.camera.focus(plane_point(cam, img, pos), "Focus plane");
+                    }
                 } else if self.tool_ui.picking && response.clicked_by(egui::PointerButton::Primary)
                 {
                     self.contact_pick_ui(cam, u, v);
@@ -1600,10 +1738,10 @@ impl Editor {
                     let center = project(
                         self.scene.rig().zone_anchor(self.zone).map(|v| v as f32),
                         img,
-                        cam,
+                        actor_cam,
                     );
                     for i in 0..6 {
-                        let point = project(a.anchor_world_m[i].map(|v| v as f32), img, cam);
+                        let point = project(a.anchor_world_m[i].map(|v| v as f32), img, actor_cam);
                         let usage = (a.extension_strain[i].max(0.) / a.extension_limit[i])
                             .max(a.shear_strain[i] / a.shear_limit[i]);
                         let color = if usage > 0.85 { WARN } else { ACCENT };
@@ -1615,7 +1753,7 @@ impl Editor {
             if self.panels.zone_probes && self.scene.retarget {
                 let points = TISSUE_ZONES.map(|z| {
                     let a = self.scene.rig().zone_anchor(z);
-                    (z, project(a.map(|x| x as f32), img, cam))
+                    (z, project(a.map(|x| x as f32), img, actor_cam))
                 });
                 for (z, p) in points {
                     painter.circle_filled(
@@ -1642,15 +1780,18 @@ impl Editor {
                     }
                 }
             }
+            if self.rig_ui.source_overlay {
+                self.draw_live_rig(&painter, img, actor_cam);
+            }
             if self.panels.skeleton && self.scene.retarget {
                 let joints = self.scene.rig().joints();
                 for (i, p) in joints.iter().enumerate() {
-                    let a = project(*p, img, cam);
+                    let a = project(*p, img, actor_cam);
                     if let Some(parent) = JOINT_PARENTS[i] {
-                        let b = project(joints[parent as usize], img, cam);
+                        let b = project(joints[parent as usize], img, actor_cam);
                         painter.line_segment([a, b], Stroke::new(1.8, ACCENT));
                     }
-                    painter.circle_filled(a, 3., GOOD);
+                    painter.circle_filled(a, 3., ACCENT);
                     if self.panels.joint_labels {
                         let name = format!("{:?}", JOINTS[i]);
                         let (offset, align) = if name.starts_with("Right") {
@@ -1727,8 +1868,22 @@ impl eframe::App for Editor {
         if self.bounded_finished_at.is_some() {
             return;
         }
-        if self.camera_smoke {
-            crate::ux_smoke::camera_input(self.frames, ctx, input);
+        if self.rig_ui.smoke.is_some() {
+            self.rig_ui.pointer_test(self.frames, input);
+        } else if self.rig_ui.workflow_smoke {
+            crate::ux_smoke::rig_workflow_input(self.frames, ctx, input);
+        } else if self.squat_smoke.is_some() {
+            crate::ux_smoke::squat_input(self.frames, ctx, input);
+        } else if self.skin_smoke.is_some() {
+            crate::ux_smoke::skin_input(self.frames, ctx, input);
+        } else if self.camera_smoke {
+            crate::ux_smoke::camera_input(
+                self.frames,
+                ctx,
+                input,
+                self.max_frames.is_some_and(|n| n >= 240),
+                self.scene.asset.is_local(),
+            );
         } else if self.tool_smoke.is_some() {
             crate::ux_smoke::tool_input(self.frames, ctx, input);
         } else if self.ux_smoke {
@@ -1742,9 +1897,24 @@ impl eframe::App for Editor {
             self.poll_bounded_close(ui.ctx());
             return;
         }
+        if self.rig_ui.workflow_smoke
+            && matches!(
+                self.frames,
+                0 | 1 | 2 | 4 | 8 | 14 | 18 | 21 | 25 | 28 | 29 | 33 | 35 | 49 | 52
+            )
+        {
+            eprintln!("rig_workflow frame={}", self.frames);
+        }
         if let Some(panel) = self.probe_panel.as_mut() {
             if panel.panel(ui, true) {
                 self.probe_panel = None;
+                self.previous = Instant::now();
+            }
+            return;
+        }
+        if let Some(panel) = self.knit_panel.as_mut() {
+            if panel.panel(ui, true) {
+                self.knit_panel = None;
                 self.previous = Instant::now();
             }
             return;
@@ -1853,7 +2023,12 @@ impl eframe::App for Editor {
         if self.panels.inspector_tab != 5 {
             self.tool_ui.picking = false;
         }
+        if self.panels.inspector_tab != 7 && self.rig_ui.smoke.is_none() {
+            self.release_fabric_grip();
+        }
         self.pause_cache_tick(ui.ctx());
+        self.prepare_skin_smoke_frame();
+        self.prepare_squat_smoke_frame();
         let sim_dt = self.clock_smoke_dt(dt);
         let render_scene_id = self.scene_generation;
         let start = Instant::now();
@@ -1924,6 +2099,9 @@ impl eframe::App for Editor {
         if self.camera_smoke {
             self.verify_camera_smoke(ui.ctx());
         }
+        self.verify_skin_smoke(ui.ctx());
+        self.verify_squat_smoke(ui.ctx());
+        self.verify_rig_workflow();
         self.frames += 1;
         self.profile.finish(crate::profiling::Sample {
             scene: render_scene_id,
@@ -1962,6 +2140,29 @@ impl eframe::App for Editor {
             if self.scene.cloth_enabled() {
                 println!("native_cloth={}", self.scene.cloth_info());
             }
+            if self.panels.inspector_tab == 6
+                || self.rig_ui.source_overlay
+                || self.scene.p.motion == BodyMotion::BarbellSquat
+            {
+                if let Some(actor) = self.scene.actor() {
+                    println!("native_source_rig={}", actor.source_rig_info());
+                }
+            }
+            if let Some(k) = self.scene.stockings.as_ref() {
+                let d = k.diagnostics();
+                println!(
+                    "native_mounted={}",
+                    serde_json::json!({
+                        "completed_fixed_steps":self.cloth_ui.mounted_steps,
+                        "fabric_only_steps":self.cloth_ui.fabric_only_ticks,
+                        "max_support_error_m":d.max_support_error_m,"max_self_penetration_m":d.max_self_penetration_m,
+                        "self_pairs":d.self_pairs,"contacts":d.contact_samples,"tensile_strain":d.max_tensile_strain,
+                        "shear_strain":d.max_shear_strain,"broken_nodes":d.broken_nodes,"removed_triangles":d.removed_triangles,
+                        "water_g":d.water_g,"injected_g":d.injected_g,"mass_balance_error_g":d.mass_balance_error_g,"solver_ms":d.solver_ms,
+                        "skin_profile_enabled":self.scene.skin_scattering_profile_enabled(),"directional_fabric_strength":self.scene.directional_fabric_strength()
+                    })
+                );
+            }
             if self.compare {
                 println!(
                     "compare={} synced=true secondary_work_ms={:.3} secondary={}",
@@ -1983,6 +2184,24 @@ impl eframe::App for Editor {
                 self.p95()
             );
             println!("editor_clock={}", self.clock_json());
+            println!("native_world_walk={}", self.scene.walk_info());
+            println!(
+                "native_viewport={}",
+                serde_json::json!({"framebuffer":self.scene.renderer().dimensions(),"span_m":self.camera.pose.span,"pitch_rad":self.camera.pose.pitch,"yaw_rad":self.camera.pose.yaw,"track":self.camera.follow_actor,"eye_m":self.camera.pose.camera().eye,"target_m":self.camera.pose.camera().target,"clip_near_m":self.camera.pose.camera().near_m,"clip_far_m":self.camera.pose.camera().far_m})
+            );
+            if self.scene.p.motion == BodyMotion::BarbellSquat || self.squat_smoke.is_some() {
+                println!("squat_state={}", self.squat_diagnostic_json());
+            }
+            println!(
+                "skin_visual_state={}",
+                serde_json::json!({
+                    "pose_correctives":self.scene.pose_correctives_info(),
+                    "regional_skin_detail":{"available":self.scene.regional_skin_detail_available(),
+                        "configured":self.scene.regional_skin_detail_enabled(),
+                        "micro_normal_master":self.render_options.micro_normal,
+                        "pose_output_permitted":self.scene.regional_skin_detail_available()&&self.scene.regional_skin_detail_enabled()&&self.scene.retarget&&self.render_options.micro_normal}
+                })
+            );
             println!("editor_profile={}", self.profile.summary());
             println!(
                 "editor_render_counts={}",

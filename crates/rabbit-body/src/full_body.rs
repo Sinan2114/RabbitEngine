@@ -4,6 +4,7 @@ mod envelope;
 pub use crate::body_types::*;
 pub(super) use crate::math::{add, cross, dot, mix, mul, norm, sub, unit, V};
 use crate::{
+    barbell_squat::{sample_fixed as sample_squat_fixed, SQUAT_CYCLE_STEPS},
     calibrated_gait::{pitch_vector, sole_diagnostic, target as calibrated_target, ReferenceCycle},
     muscle::Actuator,
     AnatomyProfile, BodyError, Detail, LocalTissueState, PoseDriver, TissueInput, TissueSolver,
@@ -47,7 +48,7 @@ fn controls(
         contact: [true; 2],
     };
     match m {
-        BodyMotion::Stand => {}
+        BodyMotion::Stand | BodyMotion::BarbellSquat => {}
         BodyMotion::Walk => {
             let p = walk_phase;
             c.pelvis[0] = 0.017 * (TAU * p).sin();
@@ -262,6 +263,7 @@ pub struct BodyDynamics {
     walk_frequency_hz: f64,
     current_walk_hz: f64,
     motion_t: f64,
+    squat_steps: u64,
     from: Controls,
     control: Controls,
     acc: f64,
@@ -316,6 +318,7 @@ impl BodyDynamics {
             walk_frequency_hz: crate::BASE_WALK_FREQUENCY_HZ,
             current_walk_hz: crate::BASE_WALK_FREQUENCY_HZ,
             motion_t: 0.,
+            squat_steps: 0,
             from: control,
             control,
             acc: 0.,
@@ -336,7 +339,7 @@ impl BodyDynamics {
         // Begin at a settled, loaded stand rather than silently switching from
         // zero-force geometry on the first presented frame. No elapsed user time.
         for _ in 0..240 {
-            r.tick();
+            r.tick()?;
         }
         r.ticks = 0;
         r.motion_t = 0.;
@@ -515,22 +518,94 @@ impl BodyDynamics {
     pub fn body_metrics(&self) -> BodyMetrics {
         self.metrics
     }
+    /// Enter (or explicitly restart) the barbell ready scene without advancing
+    /// simulation time. Validates the full fixed-step cycle before mutating
+    /// state. This is a setup cut, not an animation of picking up the bar.
+    pub fn prepare_barbell_squat(&mut self) -> Result<(), BodyError> {
+        for k in 0..SQUAT_CYCLE_STEPS {
+            sample_squat_fixed(&self.anatomy, k).map_err(|_| BodyError::SquatIk)?;
+        }
+        let sample = sample_squat_fixed(&self.anatomy, 0).map_err(|_| BodyError::SquatIk)?;
+        let driver = PoseDriver::new(&self.anatomy, &sample.joints_m)
+            .map_err(|_| BodyError::TissueDriver)?;
+        self.motion = BodyMotion::BarbellSquat;
+        self.motion_t = 0.;
+        self.squat_steps = 0;
+        self.walk_phase = 0.;
+        self.control = controls(BodyMotion::Stand, 0., self.armor_load, self.gait, 0.);
+        self.from = self.control;
+        self.install_squat_pose(sample);
+        self.driver = driver;
+        self.root_velocity = [0.; 3];
+        self.com_velocity = [0.; 3];
+        self.metrics.root_acceleration_m_s2 = [0.; 3];
+        self.metrics.center_of_mass_acceleration_m_s2 = [0.; 3];
+        self.metrics.walk_phase = 0.;
+        self.metrics.gait_virtual_sole_evaluated = false;
+        self.metrics.foot_sole_clearance_m = [0.; 2];
+        self.metrics.foot_support_point_m = [[0.; 3]; 2];
+        let armor_kg = 16. * self.armor_load;
+        let body_mass = self.profile.mass_kg + armor_kg;
+        let body_com = mass_center(&self.anatomy, &self.pose, armor_kg);
+        let total_mass = body_mass + sample.metrics.bar_mass_kg;
+        self.com = mul(
+            add(
+                mul(body_com, body_mass),
+                mul(sample.metrics.bar_center_m, sample.metrics.bar_mass_kg),
+            ),
+            1. / total_mass,
+        );
+        self.metrics.center_of_mass_m = self.com;
+        self.metrics.support_force_n = total_mass * 9.80665;
+        self.metrics.contact_load_n = support_distribution(
+            self.com,
+            &self.pose,
+            [true, true],
+            self.metrics.support_force_n,
+        );
+        self.refresh();
+        Ok(())
+    }
+    fn install_squat_pose(&mut self, sample: crate::BarbellSquatSample) {
+        self.pose = sample.joints_m;
+        self.metrics.barbell_squat = Some(sample.metrics);
+        self.control.contact = [true, true];
+        self.control.foot_pitch = [0.; 2];
+        self.control.lean = sample.torso_lean_rad;
+        for (k, shoulder) in [5, 9].into_iter().enumerate() {
+            let a = self.pose[shoulder];
+            let b = self.pose[shoulder + 1];
+            let c = self.pose[shoulder + 2];
+            self.control.elbow[k] =
+                PI - dot(unit(sub(a, b)), unit(sub(c, b))).clamp(-1., 1.).acos();
+        }
+    }
     pub fn advance(&mut self, dt_seconds: f64, motion: BodyMotion) -> Result<(), BodyError> {
         if !(dt_seconds > 0. && dt_seconds <= 0.25) {
             return Err(BodyError::TimeStep);
         }
+        if self.motion != motion && motion == BodyMotion::BarbellSquat {
+            self.prepare_barbell_squat()?;
+        }
         self.tissue.begin_projection_window();
         if self.motion != motion {
-            self.from = self.control;
+            self.from = if self.motion == BodyMotion::BarbellSquat {
+                // Selecting a non-barbell scene is a setup cut (not a bar
+                // release animation). Start the ordinary pose transition safely.
+                controls(BodyMotion::Stand, 0., self.armor_load, self.gait, 0.)
+            } else {
+                self.control
+            };
             self.motion = motion;
             self.motion_t = 0.;
+            self.squat_steps = 0;
             self.walk_phase = 0.;
         }
         self.acc += dt_seconds;
         let mut moved = false;
         while self.acc + 1e-12 >= H {
             self.acc = (self.acc - H).max(0.);
-            self.tick();
+            self.tick()?;
             moved = true;
         }
         if moved {
@@ -538,7 +613,16 @@ impl BodyDynamics {
         }
         Ok(())
     }
-    fn tick(&mut self) {
+    fn tick(&mut self) -> Result<(), BodyError> {
+        let squat = if self.motion == BodyMotion::BarbellSquat {
+            let next = self.squat_steps + 1;
+            let sample = sample_squat_fixed(&self.anatomy, next).map_err(|_| BodyError::SquatIk)?;
+            self.squat_steps = next;
+            Some(sample)
+        } else {
+            None
+        };
+        let setup_cut = self.metrics.barbell_squat.is_some() != squat.is_some();
         self.ticks += 1;
         self.motion_t += H;
         let support = match self.equipment {
@@ -596,7 +680,19 @@ impl BodyDynamics {
         };
         self.control = interpolate(self.from, target, blend);
         let old = self.pose;
-        self.pose = skeleton(self.control, &self.anatomy);
+        if let Some(sample) = squat {
+            self.install_squat_pose(sample);
+        } else {
+            self.pose = skeleton(self.control, &self.anatomy);
+            self.metrics.barbell_squat = None;
+        }
+        // Selecting a barbell setup or leaving it is an explicit scene cut,
+        // not an instantaneously accelerated human pose or bar pickup. Keep
+        // tissue state; reset only the frame differentiator at that cut.
+        if setup_cut {
+            self.driver =
+                PoseDriver::new(&self.anatomy, &self.pose).map_err(|_| BodyError::TissueDriver)?;
+        }
         self.metrics.gait_virtual_sole_evaluated =
             self.motion == BodyMotion::Walk && self.gait == crate::GaitStyle::ReferenceCalibrated;
         if self.metrics.gait_virtual_sole_evaluated {
@@ -614,13 +710,45 @@ impl BodyDynamics {
             self.metrics.foot_sole_clearance_m = [0.; 2];
             self.metrics.foot_support_point_m = [[0.; 3]; 2];
         }
-        let root_vel = mul(sub(self.pose[0], old[0]), 1. / H);
-        self.metrics.root_acceleration_m_s2 = mul(sub(root_vel, self.root_velocity), 1. / H);
+        let root_vel = if setup_cut {
+            [0.; 3]
+        } else {
+            mul(sub(self.pose[0], old[0]), 1. / H)
+        };
+        self.metrics.root_acceleration_m_s2 = if setup_cut {
+            [0.; 3]
+        } else {
+            mul(sub(root_vel, self.root_velocity), 1. / H)
+        };
         self.root_velocity = root_vel;
         let armor_kg = 16. * self.armor_load;
-        let com = mass_center(&self.anatomy, &self.pose, armor_kg);
-        let com_vel = mul(sub(com, self.com), 1. / H);
-        let com_acc = mul(sub(com_vel, self.com_velocity), 1. / H);
+        let body_com = mass_center(&self.anatomy, &self.pose, armor_kg);
+        let body_mass = self.profile.mass_kg + armor_kg;
+        let (com, total_mass) = if let Some(metrics) = self.metrics.barbell_squat {
+            let total = body_mass + metrics.bar_mass_kg;
+            (
+                mul(
+                    add(
+                        mul(body_com, body_mass),
+                        mul(metrics.bar_center_m, metrics.bar_mass_kg),
+                    ),
+                    1. / total,
+                ),
+                total,
+            )
+        } else {
+            (body_com, body_mass)
+        };
+        let com_vel = if setup_cut {
+            [0.; 3]
+        } else {
+            mul(sub(com, self.com), 1. / H)
+        };
+        let com_acc = if setup_cut {
+            [0.; 3]
+        } else {
+            mul(sub(com_vel, self.com_velocity), 1. / H)
+        };
         self.com = com;
         self.com_velocity = com_vel;
         let contacts = self.contacts();
@@ -628,7 +756,7 @@ impl BodyDynamics {
         // COM acceleration: Fz=m(g+a_COM). No ground pull, and zero while
         // airborne. Bound numerical shocks from kinematic phase changes.
         let force = if contacts.iter().any(|&v| v) {
-            (self.profile.mass_kg + armor_kg) * (9.80665 + com_acc[1]).clamp(0., 6. * 9.80665)
+            total_mass * (9.80665 + com_acc[1]).clamp(0., 6. * 9.80665)
         } else {
             0.
         };
@@ -693,6 +821,7 @@ impl BodyDynamics {
             ..TissueInput::default()
         };
         self.tissue.step_fixed_unchecked(&input);
+        Ok(())
     }
     fn contacts(&self) -> [bool; 2] {
         std::array::from_fn(|i| {
@@ -827,10 +956,17 @@ impl BodyRig {
     fn update_surface(&mut self) {
         self.volume_error = self.mesh.update(&self.inner.pose, &self.inner.metrics);
     }
+    /// Enter the ready pose at the current simulation time and refresh the envelope.
+    pub fn prepare_barbell_squat(&mut self) -> Result<(), BodyError> {
+        self.inner.prepare_barbell_squat()?;
+        self.update_surface();
+        Ok(())
+    }
     pub fn advance(&mut self, dt: f64, motion: BodyMotion) -> Result<(), BodyError> {
         let before = self.inner.ticks;
+        let enter_squat = motion == BodyMotion::BarbellSquat && self.inner.motion != motion;
         self.inner.advance(dt, motion)?;
-        if self.inner.ticks != before {
+        if self.inner.ticks != before || enter_squat {
             self.update_surface();
         }
         Ok(())

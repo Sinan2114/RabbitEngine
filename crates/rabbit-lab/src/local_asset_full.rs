@@ -3,15 +3,23 @@ mod body_shape;
 mod cloth_adapter;
 mod contact_mesh;
 mod ground;
+mod source_rig;
+use crate::barbell_prop::{self, BarbellProp};
+pub use source_rig::SourceJointPose;
+use source_rig::{ContactStats, SourceRig};
+pub mod knit;
 use crate::hair_motion::{HairMotion, HeadPose};
+use crate::joint_corrective::{
+    self, BindInfluence, CorrectionStats, CorrectiveBinding, CorrectivePose,
+};
 pub use body_shape::BodyShape;
 pub use contact_mesh::{ContactHit, ContactSegment, ContactVertex};
-use glam::{Mat3A, Quat, Vec3, Vec3A};
+use glam::{Mat3, Mat3A, Quat, Vec3, Vec3A};
 use rabbit_body::{BodyEquipment, BodyMotion, BodyPoseSource, BodyRig, Detail};
 use rabbit_contracts::{SurfaceFrame, SurfaceTopology};
 use rabbit_render::{
     BoundSurface, Camera, Dielectric, ImageRgba8, MaterialChannel, OffscreenRenderer, PbrAtlas,
-    PbrVertex, RenderOptions, RenderResult, VertexMaterial, WrapMode,
+    PbrVertex, RenderOptions, RenderResult, SkinRegionWeights, VertexMaterial, WrapMode,
 };
 use serde_json::{json, Value};
 use std::io::{Cursor, Read};
@@ -41,6 +49,7 @@ struct Vertex {
     soft: [f32; 11],
     bone_mask: u8,
     tissue_mask: u16,
+    corrective: Option<BindInfluence>,
 }
 /// Cache the complete position and inverse-transpose normal transform once per
 /// canonical segment, for each new solver pose. Per-vertex hot path no longer
@@ -87,6 +96,7 @@ impl Vertex {
             soft,
             bone_mask: influence_mask(&w) as u8,
             tissue_mask: influence_mask(&soft),
+            corrective: None,
         }
     }
 }
@@ -121,11 +131,7 @@ fn pose_inputs(
         std::array::from_fn(|i| Vec3::from_array(m.tissues[i].displacement_m.map(|v| v as f32)));
     (t, soft, m.time_s)
 }
-fn skin_cached(
-    v: &Vertex,
-    t: &[CachedTransform; 16],
-    soft: &[Vec3A; 11],
-) -> ([f32; 3], [f32; 3], f32) {
+fn skin_cached(v: &Vertex, t: &[CachedTransform], soft: &[Vec3A; 11]) -> ([f32; 3], [f32; 3], f32) {
     let (mut p, mut n) = (Vec3A::ZERO, Vec3A::ZERO);
     let vp = Vec3A::from(v.p);
     let vn = Vec3A::from(v.n);
@@ -150,6 +156,70 @@ fn skin_cached(
         n.try_normalize().unwrap_or(Vec3A::Y).to_array(),
         d.length(),
     )
+}
+/// Shared optional correction path for the actual visible vertex and the
+/// exact same cloth proxy / body collision samples. The disabled branch
+/// returns the old skin_cached tuple unchanged, including tissue transfer.
+fn skin_cached_corrected(
+    v: &Vertex,
+    t: &[CachedTransform],
+    soft: &[Vec3A; 11],
+    pose: Option<&CorrectivePose>,
+) -> ([f32; 3], [f32; 3], f32, Vec3) {
+    let (p, n, transfer) = skin_cached(v, t, soft);
+    let (Some(pose), Some(bind)) = (pose, v.corrective) else {
+        return (p, n, transfer, Vec3::ZERO);
+    };
+    let mut linear = Mat3A::ZERO;
+    for (id, w) in v.ids.into_iter().zip(v.w) {
+        if w > 0. {
+            linear += t[id].position * w;
+        }
+    }
+    let linear = Mat3::from_cols(
+        Vec3::from(linear.x_axis),
+        Vec3::from(linear.y_axis),
+        Vec3::from(linear.z_axis),
+    );
+    let (delta, normal) = pose.correct_normal(bind, Vec3::from_array(n), linear);
+    if delta == Vec3::ZERO {
+        return (p, n, transfer, delta);
+    }
+    (
+        (Vec3::from_array(p) + delta).to_array(),
+        normal.to_array(),
+        transfer,
+        delta,
+    )
+}
+fn local_regional_palette(
+    binding: Option<&CorrectiveBinding>,
+    skin: bool,
+    verts: &[Vertex],
+    base: &[VertexMaterial],
+) -> Option<Vec<VertexMaterial>> {
+    if !skin {
+        return None;
+    }
+    let binding = binding?;
+    let mut count = 0usize;
+    let palette: Vec<_> = verts
+        .iter()
+        .zip(base)
+        .map(|(v, &mat)| {
+            let w = binding.regions(v.p, v.ids, v.w);
+            if w.flexion + w.forearm <= 1e-5 {
+                return mat;
+            }
+            count += 1;
+            mat.with_regional_skin_weights(SkinRegionWeights {
+                general: 0.,
+                forearm: w.forearm,
+                flexion: w.flexion,
+            })
+        })
+        .collect();
+    (count > 0).then_some(palette)
 }
 /// Prior scalar formula retained solely for an explicit correctness/performance
 /// verifier. No runtime fallback or reference evaluation in the normal draw path.
@@ -183,9 +253,11 @@ fn skin_reference(
 
 struct Part {
     source_index: Option<usize>,
+    source_rig_ids: Option<Vec<[u8; 4]>>,
     cloth_part: bool,
     cloth_offset_m: Vec<f32>,
     skin: bool,
+    fabric: bool,
     sleeve_contact: bool,
     indices: Vec<u32>,
     frame: SurfaceFrame,
@@ -195,18 +267,32 @@ struct Part {
     /// A rigid head-attached groom needs no dense skin/tissue influence records.
     rigid_rest: Option<SurfaceFrame>,
     original_palette: Vec<VertexMaterial>,
+    regional_palette: Option<Vec<VertexMaterial>>,
     transfer_m: Vec<f32>,
 }
 pub struct LocalLocalAsset {
     pub renderer: OffscreenRenderer,
     pub rig: BodyRig,
     body_shape: BodyShape,
+    source_rig: Option<Box<SourceRig>>,
+    source_rig_error: Option<String>,
+    squat_bar: Option<BarbellProp>,
+    squat_report: Value,
     floor: Option<ground::Ground>,
     floor_visible: bool,
+    scene_placement: rabbit_render::ScenePlacement,
     parts: Vec<Part>,
     cloth: Option<cloth_adapter::ClothAdapter>,
     cloth_enabled: bool,
     bones: [Bone; 16],
+    corrective_binding: Option<CorrectiveBinding>,
+    corrective_mapped_vertices: usize,
+    pose_correctives_enabled: bool,
+    corrective_report: Value,
+    regional_skin_detail_enabled: bool,
+    skin_scattering_profile_enabled: bool,
+    directional_fabric_strength: f32,
+    regional_palette_dirty: std::cell::Cell<bool>,
     pub motion: BodyMotion,
     pub skin_diffusion: bool,
     pub source_pose: bool,
@@ -391,6 +477,7 @@ impl LocalLocalAsset {
         if &source_rest != model.source_joints_m() {
             return Err("LOD/derivative source landmark mismatch".into());
         }
+        let corrective_binding = CorrectiveBinding::new(source_rest).ok();
         let source_joints = source_rest.map(Vec3::from_array);
         let mut bs = Vec::new();
         for [a, b] in crate::model_binding::SEGMENT_PAIRS {
@@ -410,6 +497,17 @@ impl LocalLocalAsset {
         }
         let bones: [Bone; 16] = bs.try_into().map_err(|_| "bad bones")?;
         let renderer = OffscreenRenderer::new(width, height)?;
+        let (mut source_rig, mut source_rig_error) = if local_sample {
+            match SourceRig::load(&base, &mf) {
+                Ok(r) => (Some(Box::new(r)), None),
+                Err(e) => (None, Some(e.to_string())),
+            }
+        } else {
+            (
+                None,
+                Some("no validated 52-joint source sidecar for this model".to_owned()),
+            )
+        };
         let mut parts = Vec::new();
         let (mut total_v, mut total_t) = (0, 0);
         for (i, p) in mf["parts"]
@@ -475,7 +573,11 @@ impl LocalLocalAsset {
                 }
                 pos.push(p.to_array());
                 nor.push(m.to_array());
-                verts.push(Vertex::new(p, m, ids, w, tissue(p, &bones, ids, w)));
+                let mut vertex = Vertex::new(p, m, ids, w, tissue(p, &bones, ids, w));
+                vertex.corrective = corrective_binding
+                    .as_ref()
+                    .and_then(|b| b.influence(p, ids, w));
+                verts.push(vertex);
                 let mut v = PbrVertex::new(uv0, normal_scale);
                 if alpha == "MASK" {
                     v = v.with_alpha_cutoff(number(&pjson_cutoff(&mf, i))?);
@@ -529,6 +631,12 @@ impl LocalLocalAsset {
                 mat
             };
             let original_palette = vec![mat; n as usize];
+            let regional_palette = local_regional_palette(
+                corrective_binding.as_ref(),
+                skin && !neutral_derivative,
+                &verts,
+                &original_palette,
+            );
             let mesh = renderer.bind_pbr(&topology, &original_palette, &uv, &atlas)?;
             renderer.init_material_reference(&mesh, &frame)?;
             let triangles = (k / 3) as usize;
@@ -536,8 +644,25 @@ impl LocalLocalAsset {
             total_v += n as usize;
             let cloth_part =
                 local_sample && !legacy_local_sample && name.starts_with("Local garment /");
+            let source_rig_ids = if let Some(sr) = &source_rig {
+                match sr
+                    .ids(&base, i, p["mesh_file"].as_str().ok_or("mesh file")?, &data)
+                    .and_then(|ids| {
+                        sr.validate_weights(&verts, &ids)?;
+                        Ok(ids)
+                    }) {
+                    Ok(ids) => Some(ids),
+                    Err(e) => {
+                        source_rig_error = Some(e.to_string());
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             parts.push(Part {
                 source_index: Some(i),
+                source_rig_ids,
                 cloth_part,
                 cloth_offset_m: if cloth_part {
                     vec![0.; n as usize]
@@ -545,6 +670,7 @@ impl LocalLocalAsset {
                     Vec::new()
                 },
                 skin,
+                fabric: textile,
                 sleeve_contact: !local_sample
                     && !neutral_derivative
                     && matches!(
@@ -561,28 +687,61 @@ impl LocalLocalAsset {
                 shape_bind: None,
                 rigid_rest: None,
                 original_palette,
+                regional_palette,
                 transfer_m: vec![0.; n as usize],
             });
+        }
+        if parts.iter().any(|p| p.source_rig_ids.is_none()) {
+            source_rig = None;
         }
         let rig = model.rig(detail, BodyEquipment::Baseline)?;
         let cloth = if local_sample && !legacy_local_sample {
             Some(cloth_adapter::ClothAdapter::from_packet(
-                &base, &parts, &bones,
+                &base,
+                &parts,
+                &bones,
+                corrective_binding.as_ref(),
+                source_rig.as_deref(),
             )?)
         } else {
             None
         };
         let cloth_enabled = cloth.is_some();
+        let corrective_mapped_vertices = parts
+            .iter()
+            .flat_map(|p| &p.verts)
+            .filter(|v| v.corrective.is_some())
+            .count();
+        let corrective_report = joint_corrective::report(
+            false,
+            corrective_mapped_vertices > 0,
+            true,
+            None,
+            CorrectionStats::default(),
+        );
         Ok(Self {
             renderer,
             rig,
             body_shape: BodyShape::default(),
+            source_rig,
+            source_rig_error,
+            squat_bar: None,
+            squat_report: Value::Null,
             floor: None,
             floor_visible: false,
+            scene_placement: Default::default(),
             parts,
             cloth,
             cloth_enabled,
             bones,
+            corrective_binding,
+            corrective_mapped_vertices,
+            pose_correctives_enabled: false,
+            corrective_report,
+            regional_skin_detail_enabled: false,
+            skin_scattering_profile_enabled: false,
+            directional_fabric_strength: 0.,
+            regional_palette_dirty: std::cell::Cell::new(false),
             motion: BodyMotion::Stand,
             skin_diffusion: true,
             source_pose: true,
@@ -600,6 +759,14 @@ impl LocalLocalAsset {
             rendered_triangles: total_t,
             vertices: total_v,
         })
+    }
+    /// Set explicit world placement, without stepping/resetting the actor's
+    /// local solver or mutating any source/garment/contact vertex buffers.
+    pub fn set_scene_placement(&mut self, p: rabbit_render::ScenePlacement) {
+        self.scene_placement = p;
+    }
+    pub fn scene_placement(&self) -> rabbit_render::ScenePlacement {
+        self.scene_placement
     }
     pub fn set_floor_visible(&mut self, visible: bool) -> RenderResult<()> {
         if visible && self.floor.is_none() {
@@ -641,8 +808,25 @@ impl LocalLocalAsset {
                 .get_or_insert_with(|| part.verts.iter().map(|v| (v.p, v.n)).collect());
             for (v, &(p, n)) in part.verts.iter_mut().zip(rest.iter()) {
                 (v.p, v.n) = shape.deform(p, n);
+                v.corrective = self
+                    .corrective_binding
+                    .as_ref()
+                    .and_then(|b| b.influence(v.p, v.ids, v.w));
             }
+            part.regional_palette = local_regional_palette(
+                self.corrective_binding.as_ref(),
+                part.skin && !self.neutral_derivative,
+                &part.verts,
+                &part.original_palette,
+            );
         }
+        self.corrective_mapped_vertices = self
+            .parts
+            .iter()
+            .flat_map(|p| &p.verts)
+            .filter(|v| v.corrective.is_some())
+            .count();
+        self.regional_palette_dirty.set(true);
         self.body_shape = shape;
         if self.source_pose {
             self.reset_source_pose();
@@ -694,9 +878,11 @@ impl LocalLocalAsset {
         self.hair_triangles = tri;
         self.parts.push(Part {
             source_index: None,
+            source_rig_ids: None,
             cloth_part: false,
             cloth_offset_m: Vec::new(),
             skin: false,
+            fabric: false,
             sleeve_contact: false,
             indices: h.topology.indices,
             frame: h.frame,
@@ -705,6 +891,7 @@ impl LocalLocalAsset {
             shape_bind: None,
             rigid_rest,
             original_palette: h.palette,
+            regional_palette: None,
             transfer_m: vec![0.; count],
         });
         self.rendered_triangles += tri;
@@ -716,6 +903,8 @@ impl LocalLocalAsset {
                 .update_materials(&p.mesh, &p.original_palette)?;
         }
         self.palette_channel.set(MaterialChannel::Lit);
+        self.regional_palette_dirty
+            .set(self.regional_skin_detail_enabled);
         if !self.source_pose {
             self.update_pose()?;
         }
@@ -779,6 +968,82 @@ impl LocalLocalAsset {
     pub fn hair_dynamics_enabled(&self) -> bool {
         self.hair_dynamics
     }
+    pub fn pose_correctives_available(&self) -> bool {
+        self.corrective_mapped_vertices > 0
+    }
+    pub fn pose_correctives_enabled(&self) -> bool {
+        self.pose_correctives_enabled
+    }
+    pub fn pose_correctives_info(&self) -> Value {
+        let mut info = self.corrective_report.clone();
+        info["mapped_vertices"] = json!(self.corrective_mapped_vertices);
+        info
+    }
+    pub fn set_pose_correctives_enabled(&mut self, enabled: bool) -> RenderResult<()> {
+        if enabled && !self.pose_correctives_available() {
+            return Err("no validated canonical local joint corrective mapping".into());
+        }
+        if self.pose_correctives_enabled == enabled {
+            return Ok(());
+        }
+        let previous = self.pose_correctives_enabled;
+        self.pose_correctives_enabled = enabled;
+        // Corrected targets/body samples change together; a prior cloth
+        // episode cannot be carried across this spatial discontinuity.
+        if let Some(c) = &mut self.cloth {
+            c.invalidate();
+        }
+        if self.source_pose {
+            self.corrective_report = joint_corrective::report(
+                enabled,
+                self.pose_correctives_available(),
+                true,
+                None,
+                CorrectionStats::default(),
+            );
+            Ok(())
+        } else if let Err(e) = self.update_pose() {
+            self.pose_correctives_enabled = previous;
+            if let Some(c) = &mut self.cloth {
+                c.invalidate();
+            }
+            let _ = self.update_pose();
+            Err(e)
+        } else {
+            Ok(())
+        }
+    }
+    pub fn regional_skin_detail_available(&self) -> bool {
+        self.parts.iter().any(|p| p.regional_palette.is_some())
+    }
+    pub fn regional_skin_detail_enabled(&self) -> bool {
+        self.regional_skin_detail_enabled
+    }
+    pub fn set_regional_skin_detail_enabled(&mut self, enabled: bool) -> RenderResult<()> {
+        if enabled && !self.regional_skin_detail_available() {
+            return Err("regional skin detail requires verified visible skin reference".into());
+        }
+        if self.regional_skin_detail_enabled != enabled {
+            self.regional_skin_detail_enabled = enabled;
+            self.regional_palette_dirty.set(true);
+        }
+        Ok(())
+    }
+    fn pose_corrective_frame(&self, transforms: &[Transform; 16]) -> Option<CorrectivePose> {
+        if !self.pose_correctives_enabled {
+            return None;
+        }
+        let binding = self.corrective_binding.as_ref()?;
+        if let Some(r) = &self.source_rig {
+            let joints = r.canonical_pose();
+            let rotations = std::array::from_fn(|i| r.segment_pose(i).1);
+            binding.pose(&joints, &rotations).ok()
+        } else {
+            binding
+                .pose(self.rig.joints(), &transforms.map(|t| t.q))
+                .ok()
+        }
+    }
     pub fn cloth_enabled(&self) -> bool {
         self.cloth_enabled
     }
@@ -829,19 +1094,245 @@ impl LocalLocalAsset {
             0.
         }
     }
+    pub fn skin_scattering_profile_available(&self) -> bool {
+        self.parts.iter().any(|p| p.skin)
+    }
+    pub fn skin_scattering_profile_enabled(&self) -> bool {
+        self.skin_scattering_profile_enabled
+    }
+    pub fn set_skin_scattering_profile_enabled(&mut self, enabled: bool) -> RenderResult<()> {
+        if enabled && !self.skin_scattering_profile_available() {
+            return Err("validated visible skin unavailable".into());
+        }
+        if self.skin_scattering_profile_enabled != enabled {
+            self.skin_scattering_profile_enabled = enabled;
+            self.regional_palette_dirty.set(true);
+        }
+        Ok(())
+    }
+    pub fn directional_fabric_available(&self) -> bool {
+        self.parts.iter().any(|p| p.fabric)
+    }
+    pub fn directional_fabric_strength(&self) -> f32 {
+        self.directional_fabric_strength
+    }
+    pub fn set_directional_fabric_strength(&mut self, strength: f32) -> RenderResult<()> {
+        if !strength.is_finite() || !(0.0..=1.0).contains(&strength) {
+            return Err("directional fabric strength: 0..1".into());
+        }
+        if strength > 0. && !self.directional_fabric_available() {
+            return Err("validated local fabric UV unavailable".into());
+        }
+        if self.directional_fabric_strength != strength {
+            self.directional_fabric_strength = strength;
+            self.regional_palette_dirty.set(true);
+        }
+        Ok(())
+    }
+    pub fn source_rig_info(&self) -> Value {
+        self.source_rig.as_deref().map(|r|r.info(!self.source_pose)).unwrap_or_else(||json!({"available":false,"active":false,"canonical_target_count":21,"source_joint_count":0,"weighted_joint_count":0,"rotation_state_components":0,"drive_valid":false,"world_velocity_valid":false,"unavailable_reason":self.source_rig_error}))
+    }
+    /// On-demand numerical comparison of actual visible skin and an
+    /// independent scalar source hierarchy LBS. Excludes explicitly projected
+    /// bar-grasp hand vertices and optional nonlinear elbow/knee correctives.
+    pub fn verify_source_skin(&self) -> Value {
+        let Some(r) = &self.source_rig else {
+            return json!({"valid":false,"reason":"no validated source rig"});
+        };
+        if self.source_pose || self.pose_correctives_enabled {
+            return json!({"valid":false,"reason":"requires active retarget with pose correctives off"});
+        }
+        let metrics = self.rig.body_metrics();
+        let soft: [Vec3; 11] = std::array::from_fn(|i| {
+            Vec3::from_array(metrics.tissues[i].displacement_m.map(|v| v as f32))
+        });
+        let (mut count, mut skipped, mut max, mut sq, mut nmax) =
+            (0usize, 0usize, 0f32, 0f64, 0f32);
+        for part in self.parts.iter().filter(|p| p.skin) {
+            let Some(ids) = &part.source_rig_ids else {
+                return json!({"valid":false,"reason":"source skin IDs missing"});
+            };
+            for (i, v) in part.verts.iter().enumerate() {
+                if self.motion == BodyMotion::BarbellSquat {
+                    let (a, b) = r.side_weights(ids[i], v.w);
+                    if (a[0] + b[0]).max(a[1] + b[1]) > 0.5 {
+                        skipped += 1;
+                        continue;
+                    }
+                }
+                let (p, n) = r.reference_skin(v, ids[i], &soft);
+                let error = p.distance(Vec3::from_array(part.frame.positions[i]));
+                max = max.max(error);
+                sq += f64::from(error).powi(2);
+                count += 1;
+                nmax = nmax.max(n.distance(Vec3::from_array(part.frame.normals[i])));
+            }
+        }
+        json!({"valid":count>0,"measured_vertices":count,"skipped_geometric_grip_vertices":skipped,"max_position_error_m":max,"rms_position_error_m":(sq/(count.max(1)as f64)).sqrt(),"max_normal_vector_error":nmax,"scope":"actual visible skin vs independent source-matrix LBS + tissue transfer; optional downstream contact deformation would contribute residual"})
+    }
+    pub fn source_joints(&self) -> Option<&[SourceJointPose]> {
+        self.source_rig.as_deref().map(|r| r.poses.as_slice())
+    }
+    /// Diagnostics on actual visible skin, weighted by original JOINTS_0.
+    pub fn source_skin_center(&self, joint: usize) -> Option<[f32; 3]> {
+        let mut center = Vec3::ZERO;
+        let mut mass = 0.;
+        for part in self.parts.iter().filter(|p| p.skin) {
+            for ((ids, v), p) in part
+                .source_rig_ids
+                .as_ref()?
+                .iter()
+                .zip(&part.verts)
+                .zip(&part.frame.positions)
+            {
+                for (&id, w) in ids.iter().zip(v.w) {
+                    if id as usize == joint && w > 0. {
+                        center += Vec3::from_array(*p) * w;
+                        mass += w;
+                    }
+                }
+            }
+        }
+        (mass > 0.).then(|| (center / mass).to_array())
+    }
+    pub fn source_link_error_m(&self) -> Option<f32> {
+        self.source_rig.as_deref().map(SourceRig::max_link_error)
+    }
+    pub fn source_joint_offset(&self, id: usize) -> Option<[f32; 3]> {
+        self.source_rig.as_deref()?.offset(id)
+    }
+    pub fn source_curl(&self) -> Option<[f32; 2]> {
+        self.source_rig.as_deref().map(SourceRig::curl)
+    }
+    pub fn edit_source_joint(
+        &mut self,
+        id: usize,
+        degrees: [f32; 3],
+        curl: [f32; 2],
+    ) -> RenderResult<()> {
+        if self.motion == BodyMotion::BarbellSquat {
+            return Err("barbell IK controls this pose".into());
+        }
+        if !curl.iter().all(|v| (0.0..=1.0).contains(v)) {
+            return Err("invalid curl".into());
+        }
+        let rig = self.source_rig.as_deref_mut().ok_or("missing source rig")?;
+        rig.set_offset(id, degrees)?;
+        for (i, c) in curl.into_iter().enumerate() {
+            rig.set_curl(i, c)?;
+        }
+        rig.settle_hands();
+        if let Some(c) = &mut self.cloth {
+            c.invalidate();
+        }
+        self.update_pose()
+    }
+    pub fn clear_source_edits(&mut self) -> RenderResult<()> {
+        if let Some(r) = &mut self.source_rig {
+            r.reset_drive();
+        }
+        if let Some(c) = &mut self.cloth {
+            c.invalidate();
+        }
+        if !self.source_pose {
+            self.update_pose()?;
+        }
+        Ok(())
+    }
+    pub fn squat_available(&self) -> bool {
+        self.source_rig.is_some()
+    }
+    pub fn squat_rig_joints(&self) -> Option<&[SourceJointPose]> {
+        let r = self.source_rig.as_deref()?;
+        (!self.source_pose && self.motion == BodyMotion::BarbellSquat && !r.poses.is_empty())
+            .then_some(r.poses.as_slice())
+    }
+    pub fn squat_info(&self) -> Value {
+        let active = self.squat_bar.as_ref().is_some_and(|b| b.active)
+            && !self.source_pose
+            && self.motion == BodyMotion::BarbellSquat;
+        let mut j = if active {
+            self.squat_report.clone()
+        } else {
+            json!({})
+        };
+        j["available"] = json!(self.squat_available());
+        j["active"] = json!(active);
+        j["bar_visible"] = json!(active);
+        j["source_joint_count"] = json!(self.source_rig.as_deref().map_or(0, SourceRig::count));
+        j["weighted_joint_count"] = json!(self
+            .source_rig
+            .as_deref()
+            .map_or(0, SourceRig::weighted_count));
+        j["retargeted_joint_count"] = json!(if active { 52 } else { 0 });
+        j["canonical_joint_count"] = json!(21);
+        if !self.squat_available() {
+            j["unavailable_reason"] = json!(self.source_rig_error);
+        }
+        j
+    }
+    pub fn prepare_barbell_squat(&mut self) -> RenderResult<()> {
+        if !self.squat_available() {
+            return Err("barbell squat requires validated actual 52-joint local source rig".into());
+        }
+        self.rig.prepare_barbell_squat()?;
+        self.motion = BodyMotion::BarbellSquat;
+        if let Some(c) = &mut self.cloth {
+            c.invalidate();
+        }
+        if let Some(h) = &mut self.hair_motion {
+            h.clear();
+        }
+        self.update_pose()
+    }
     pub fn tick(&mut self) -> RenderResult<()> {
-        self.rig.advance(1. / 120., self.motion)?;
-        if self.cloth_enabled {
+        if self.motion == BodyMotion::BarbellSquat && !self.squat_available() {
+            return Err("barbell squat unavailable on unverified local rig".into());
+        }
+        if (self.motion == BodyMotion::BarbellSquat)
+            != self.rig.body_metrics().barbell_squat.is_some()
+        {
             if let Some(c) = &mut self.cloth {
-                let (tf, soft, time) = pose_inputs(&self.bones, self.rig.dynamics());
-                let cached = std::array::from_fn(|i| cached_transform(self.bones[i], tf[i]));
-                c.tick(&cached, &soft.map(Vec3A::from), time)?;
+                c.invalidate();
+            }
+            if let Some(h) = &mut self.hair_motion {
+                h.clear();
+            }
+        }
+        self.rig.advance(1. / 120., self.motion)?;
+        let (tf, soft, time) = pose_inputs(&self.bones, self.rig.dynamics());
+        let metrics = self.rig.body_metrics();
+        let source_frame = if let Some(source) = self.source_rig.as_deref_mut() {
+            Some(source.frame(
+                &tf,
+                metrics.floor_contact,
+                self.motion,
+                metrics.barbell_squat,
+                time,
+                true,
+            )?)
+        } else {
+            None
+        };
+        let anchors = source_frame
+            .as_ref()
+            .map(|f| f.anchors())
+            .unwrap_or_else(|| std::array::from_fn(|i| cached_transform(self.bones[i], tf[i])));
+        if self.cloth_enabled && self.cloth.is_some() {
+            let corrective = self.pose_corrective_frame(&tf);
+            if let Some(c) = &mut self.cloth {
+                c.tick(
+                    &anchors,
+                    &soft.map(Vec3A::from),
+                    time,
+                    corrective.as_ref(),
+                    source_frame.as_ref().map(|f| &f.palette),
+                )?;
             }
         }
         if self.hair_dynamics {
-            let (tf, _, time) = pose_inputs(&self.bones, self.rig.dynamics());
-            let pose = HeadPose::from(cached_transform(self.bones[3], tf[3]));
-            let torso_pose = HeadPose::from(cached_transform(self.bones[1], tf[1]));
+            let pose = HeadPose::from(anchors[3]);
+            let torso_pose = HeadPose::from(anchors[1]);
             if let Some(h) = &mut self.hair_motion {
                 h.set_body_pose(torso_pose);
             }
@@ -859,11 +1350,49 @@ impl LocalLocalAsset {
         Ok(())
     }
     pub fn update_pose(&mut self) -> RenderResult<()> {
+        if self.source_pose && self.regional_skin_detail_enabled {
+            self.regional_palette_dirty.set(true);
+        }
         self.source_pose = false;
         // External skinning consumes only the read-only, mesh-independent pose interface.
         let (transforms, soft, time) = pose_inputs(&self.bones, self.rig.dynamics());
         let cached: [CachedTransform; 16] =
             std::array::from_fn(|i| cached_transform(self.bones[i], transforms[i]));
+        let squat_metrics = if self.motion == BodyMotion::BarbellSquat {
+            self.rig.body_metrics().barbell_squat
+        } else {
+            None
+        };
+        let source_frame = if let Some(source) = self.source_rig.as_deref_mut() {
+            Some(source.frame(
+                &transforms,
+                self.rig.body_metrics().floor_contact,
+                self.motion,
+                squat_metrics,
+                time,
+                false,
+            )?)
+        } else {
+            None
+        };
+        let grasp = source_frame.as_ref().and_then(|f| f.grasp.as_ref());
+        if squat_metrics.is_some() && self.squat_bar.is_none() {
+            self.squat_bar = Some(BarbellProp::new(&self.renderer)?);
+        }
+        let live = source_frame.as_ref().map(|f| &f.palette);
+        let cached = source_frame.as_ref().map(|f| f.anchors()).unwrap_or(cached);
+        if let Some(bar) = &mut self.squat_bar {
+            bar.update(squat_metrics, time);
+        }
+        let mut palm = ContactStats::default();
+        let mut finger = ContactStats::default();
+        let mut raw_palm = ContactStats::default();
+        let mut raw_finger = ContactStats::default();
+        let mut contact_projected = [0usize; 2];
+        let mut contact_projection_max = [0f32; 2];
+        let mut shoe_min = [None::<f32>; 2];
+        let corrective = self.pose_corrective_frame(&transforms);
+        let mut corrective_stats = CorrectionStats::default();
         let soft = soft.map(Vec3A::from);
         let mut mx = 0.0f32;
         for part in &mut self.parts {
@@ -912,7 +1441,69 @@ impl LocalLocalAsset {
                 continue;
             }
             for (i, v) in part.verts.iter().enumerate() {
-                let (p, n, d) = skin_cached(v, &cached, &soft);
+                let (mut p, n, d, delta) =
+                    if let (Some(palette), Some(ids)) = (live, &part.source_rig_ids) {
+                        let source_vertex = Vertex {
+                            ids: ids[i].map(usize::from),
+                            ..*v
+                        };
+                        skin_cached_corrected(&source_vertex, palette, &soft, corrective.as_ref())
+                    } else {
+                        skin_cached_corrected(v, &cached, &soft, corrective.as_ref())
+                    };
+                if let (Some(_g), Some(ids), Some(sr), Some(m)) = (
+                    grasp,
+                    part.source_rig_ids.as_ref(),
+                    self.source_rig.as_deref(),
+                    squat_metrics,
+                ) {
+                    let ids = ids[i];
+                    if part.skin {
+                        let (pw, fw) = sr.side_weights(ids, v.w);
+                        let axis = Vec3::from_array(m.bar_axis_world.map(|v| v as f32));
+                        for j in 0..2 {
+                            let grip = Vec3::from_array(m.grip_targets_m[j].map(|v| v as f32));
+                            let before = Vec3::from_array(p);
+                            if pw[j] > 0.5 {
+                                raw_palm.record(j, before, grip, axis);
+                            }
+                            if fw[j] > 0.5 {
+                                raw_finger.record(j, before, grip, axis);
+                            }
+                            if pw[j] + fw[j] > 0.5 {
+                                let (after, push) = source_rig::project_shaft(before, grip, axis);
+                                if push > 0. {
+                                    p = after.to_array();
+                                    contact_projected[j] += 1;
+                                    contact_projection_max[j] = contact_projection_max[j].max(push);
+                                }
+                            }
+                            if pw[j] > 0.5 {
+                                palm.record(j, Vec3::from_array(p), grip, axis);
+                            }
+                            if fw[j] > 0.5 {
+                                finger.record(j, Vec3::from_array(p), grip, axis);
+                            }
+                        }
+                    }
+                    // Real shoe sole samples: visible rest vertices within 3mm
+                    // of imported shoe ground plane, weighted to a foot segment.
+                    if !part.skin && v.p.y <= 0.003 {
+                        for (j, id) in [12usize, 15].into_iter().enumerate() {
+                            if v.ids
+                                .into_iter()
+                                .zip(v.w)
+                                .filter(|(i, _)| *i == id)
+                                .map(|(_, w)| w)
+                                .sum::<f32>()
+                                > 0.8
+                            {
+                                shoe_min[j] = Some(shoe_min[j].map_or(p[1], |old| old.min(p[1])));
+                            }
+                        }
+                    }
+                }
+                corrective_stats.record(delta);
                 part.frame.positions[i] = p;
                 part.frame.normals[i] = n;
                 part.transfer_m[i] = d;
@@ -921,15 +1512,35 @@ impl LocalLocalAsset {
             part.frame.time_s = time;
         }
         self.max_transfer_m = mx;
+        self.squat_report = match (grasp, squat_metrics) {
+            (Some(g), Some(m)) => {
+                json!({"body_ik":barbell_prop::metrics_json(m),"wrist_residual_m":g.wrist_residual,"ankle_residual_m":g.ankle_residual,"palm_contact":palm.json(),"finger_contact":finger.json(),"raw_palm_contact":raw_palm.json(),"raw_finger_contact":raw_finger.json(),"contact_projected_vertices":contact_projected,"contact_projection_max_m":contact_projection_max,"phalanx_length_residual_m":g.phalanx_length_residual,"shoe_min_y_m":shoe_min,"articulated_hand_joint_count":g.active_hand.iter().filter(|&&b|b).count(),"mapping":"actual 52 source joint IDs + constrained source-local angular drive including hard shaft palm/phalanx IK","contact_model":"surface-to-shaft geometric samples after bounded 10mm skin-shell projection; raw pre-projection measured separately; not collision-force simulation or triangle CCD"})
+            }
+            _ => Value::Null,
+        };
         if self.cloth_enabled {
             if let Some(c) = &mut self.cloth {
-                c.apply(&mut self.parts, &cached, &soft, time)?;
+                c.apply(
+                    &mut self.parts,
+                    &cached,
+                    &soft,
+                    time,
+                    corrective.as_ref(),
+                    live,
+                )?;
             }
         } else {
             for p in &mut self.parts {
                 p.cloth_offset_m.fill(0.);
             }
         }
+        self.corrective_report = joint_corrective::report(
+            self.pose_correctives_enabled,
+            self.pose_correctives_available(),
+            false,
+            corrective.as_ref(),
+            corrective_stats,
+        );
         Ok(())
     }
     /// Compare the previous scalar algorithm to the cached affine path on the
@@ -1047,7 +1658,24 @@ impl LocalLocalAsset {
         )
     }
     pub fn reset_source_pose(&mut self) {
+        if let Some(r) = &mut self.source_rig {
+            r.reset_drive();
+        }
+        if !self.source_pose && self.regional_skin_detail_enabled {
+            self.regional_palette_dirty.set(true);
+        }
         self.source_pose = true;
+        if let Some(b) = &mut self.squat_bar {
+            b.active = false;
+        }
+        self.squat_report = Value::Null;
+        self.corrective_report = joint_corrective::report(
+            self.pose_correctives_enabled,
+            self.pose_correctives_available(),
+            true,
+            None,
+            CorrectionStats::default(),
+        );
         if let Some(c) = &mut self.cloth {
             c.invalidate();
         }
@@ -1082,6 +1710,7 @@ impl LocalLocalAsset {
         if self.neutral_derivative && opt.channel == MaterialChannel::Lit {
             opt.channel = MaterialChannel::AnatomyGrid;
         }
+        let regional_dirty = self.regional_palette_dirty.replace(false);
         let mode = match opt.channel {
             MaterialChannel::TissueTransfer => MaterialChannel::TissueTransfer,
             MaterialChannel::ClothDisplacement => MaterialChannel::ClothDisplacement,
@@ -1108,7 +1737,7 @@ impl LocalLocalAsset {
                 };
                 self.renderer.update_materials(&part.mesh, &palette)?;
             }
-        } else if mode != self.palette_channel.get() {
+        } else if mode != self.palette_channel.get() || regional_dirty {
             for part in &self.parts {
                 if mode == MaterialChannel::AnatomyGrid {
                     let colors: Vec<_> = if part.rigid_rest.is_some() {
@@ -1124,21 +1753,61 @@ impl LocalLocalAsset {
                     };
                     self.renderer.update_materials(&part.mesh, &colors)?;
                 } else {
-                    self.renderer
-                        .update_materials(&part.mesh, &part.original_palette)?;
+                    let palette = if self.regional_skin_detail_enabled && !self.source_pose {
+                        part.regional_palette
+                            .as_ref()
+                            .unwrap_or(&part.original_palette)
+                    } else {
+                        &part.original_palette
+                    };
+                    // Separate opt-in optical layers composed after the existing
+                    // per-vertex regional palette. No face/ear thickness is inferred.
+                    let scattering = self.skin_scattering_profile_enabled && part.skin;
+                    let fabric = self.directional_fabric_strength > 0. && part.fabric;
+                    if scattering || fabric {
+                        let optical: Vec<_> = palette
+                            .iter()
+                            .map(|&m| {
+                                let m = if scattering {
+                                    m.with_skin_scattering_profile(
+                                        rabbit_render::SkinScatteringProfile::Body,
+                                    )
+                                } else {
+                                    m
+                                };
+                                if fabric {
+                                    m.with_directional_fabric(self.directional_fabric_strength)
+                                } else {
+                                    m
+                                }
+                            })
+                            .collect();
+                        self.renderer.update_materials(&part.mesh, &optical)?;
+                    } else {
+                        self.renderer.update_materials(&part.mesh, palette)?;
+                    }
                 }
             }
         }
         self.palette_channel.set(mode);
         let mut views: Vec<_> = self.parts.iter().map(|p| (&p.mesh, &p.frame)).collect();
         views.extend_from_slice(extra);
-        if self.floor_visible && matches!(opt.channel, MaterialChannel::Lit) {
-            if let Some(floor) = &self.floor {
-                views.push((&floor.mesh, &floor.frame));
+        if self.motion == BodyMotion::BarbellSquat && !self.source_pose {
+            if let Some(b) = &self.squat_bar {
+                if b.active {
+                    views.push((&b.mesh, &b.frame));
+                }
             }
         }
-        self.renderer.draw_surfaces(
+        let ground = self
+            .floor
+            .as_ref()
+            .filter(|_| self.floor_visible && matches!(opt.channel, MaterialChannel::Lit))
+            .map(|floor| (&floor.mesh, &floor.frame));
+        self.renderer.draw_surfaces_placed(
             &views,
+            ground,
+            self.scene_placement,
             camera,
             Dielectric {
                 skin_diffusion: self.skin_diffusion && mode == MaterialChannel::Lit,
@@ -1183,7 +1852,7 @@ impl LocalLocalAsset {
     }
     pub fn info(&self) -> Value {
         json!({"source_triangles":self.source_triangles,"render_triangles":self.rendered_triangles,"vertices":self.vertices,"primitives":self.parts.len(),
-       "cloth":self.cloth_info(),"render_tissue_transfer_max_m":self.max_transfer_m,"surface_tissue_telemetry":self.surface_tissue_telemetry(),"neutral_derivative":self.neutral_derivative,"asset_kind":if self.local_sample {"LocalSample-v1 local authorized clothed export"} else if self.neutral_derivative {"LocalAsset-aligned CC0 neutral surrogate with safe source head/hands/eyes"} else {"original local LocalAsset visible clothed topology"},"source_pose":self.source_pose,"procedural_hair":self.procedural_hair,"hair_groom":self.hair_stats,"hair_dynamics_enabled":self.hair_dynamics,"hair_dynamics":if self.hair_dynamics {self.hair_motion.as_ref().map(HairMotion::info).unwrap_or(Value::Null)} else {Value::Null},"cpu_body":crate::full::metrics(&self.rig),"adapter":self.renderer.adapter().name,"backend":format!("{:?}",self.renderer.adapter().backend)})
+       "skin_scattering_profile":{"available":self.skin_scattering_profile_available(),"enabled":self.skin_scattering_profile_enabled(),"profile":"Body","skin_diffusion_master":self.skin_diffusion},"directional_fabric":{"available":self.directional_fabric_available(),"strength":self.directional_fabric_strength(),"model":"artistic UV-aligned orientation, not measured textile fiber direction"},"source_rig":self.source_rig_info(),"barbell_squat":self.squat_info(),"pose_correctives":self.pose_correctives_info(),"regional_skin_detail":{"available":self.regional_skin_detail_available(),"enabled":self.regional_skin_detail_enabled,"active":self.regional_skin_detail_enabled&&!self.source_pose},"cloth":self.cloth_info(),"render_tissue_transfer_max_m":self.max_transfer_m,"surface_tissue_telemetry":self.surface_tissue_telemetry(),"neutral_derivative":self.neutral_derivative,"asset_kind":if self.local_sample {"LocalSample-v1 local authorized clothed export"} else if self.neutral_derivative {"LocalAsset-aligned CC0 neutral surrogate with safe source head/hands/eyes"} else {"original local LocalAsset visible clothed topology"},"source_pose":self.source_pose,"procedural_hair":self.procedural_hair,"hair_groom":self.hair_stats,"hair_dynamics_enabled":self.hair_dynamics,"hair_dynamics":if self.hair_dynamics {self.hair_motion.as_ref().map(HairMotion::info).unwrap_or(Value::Null)} else {Value::Null},"cpu_body":crate::full::metrics(&self.rig),"adapter":self.renderer.adapter().name,"backend":format!("{:?}",self.renderer.adapter().backend)})
     }
 }
 fn transfer_color(m: f32) -> VertexMaterial {
@@ -1224,7 +1893,7 @@ mod retarget_tests {
                 s: 0.4 + 2. * f / 15.,
             }
         });
-        let cache = std::array::from_fn(|i| cached_transform(bones[i], transforms[i]));
+        let cache: [_; 16] = std::array::from_fn(|i| cached_transform(bones[i], transforms[i]));
         let tissue: [Vec3; 11] =
             std::array::from_fn(|i| Vec3::new(i as f32 * 0.0005, -0.003, 0.002));
         let sparse = tissue.map(Vec3A::from);
@@ -1346,6 +2015,181 @@ mod retarget_tests {
             fresh["episode_id"], fresh["steps"], fresh["active_contacts"]
         );
     }
+    #[test]
+    #[ignore = "requires authorized local LocalSample skin, garment and GPU"]
+    fn actual_local_correctives_source_and_off_identity_with_cloth() {
+        let mut l = LocalLocalAsset::new_local_sample(650, 650, Detail::Far).unwrap();
+        l.set_cloth_enabled(false).unwrap();
+        assert!(l.pose_correctives_available());
+        assert!(l.regional_skin_detail_available());
+        let cam = camera(0.35, 1., false);
+        let opt = RenderOptions::default();
+        l.draw(cam, opt).unwrap();
+        let source = l.renderer.capture().unwrap().rgba;
+        l.set_pose_correctives_enabled(true).unwrap();
+        l.set_regional_skin_detail_enabled(true).unwrap();
+        l.draw(cam, opt).unwrap();
+        assert!(
+            l.renderer.capture().unwrap().rgba == source,
+            "source pose must remain exact"
+        );
+        assert_eq!(l.pose_correctives_info()["affected_vertices"], 0);
+        l.set_regional_skin_detail_enabled(false).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../artifacts/skin-correctives-lab");
+        std::fs::create_dir_all(&root).unwrap();
+        let model = crate::model_binding::local_sample_model().unwrap();
+        let rest = model.source_joints_m();
+        let mut best = (
+            0f64,
+            BodyMotion::Jump,
+            23usize,
+            rabbit_body::Joint::LeftKnee,
+        );
+        for motion in [BodyMotion::Walk, BodyMotion::Jump] {
+            let mut r = model
+                .rig(Detail::Far, rabbit_body::BodyEquipment::Baseline)
+                .unwrap();
+            let (mut peaks, mut ticks) = ([0f64; 4], [0usize; 4]);
+            for tick in 1..=120 {
+                r.advance(1. / 120., motion).unwrap();
+                for (i, b) in rabbit_body::joint_bend_correctives(rest, r.joints())
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                {
+                    if b.weight > peaks[i] {
+                        peaks[i] = b.weight;
+                        ticks[i] = tick;
+                        if b.weight > best.0 {
+                            best = (b.weight, motion, tick, b.joint);
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "ACTUAL_LOCAL_SAMPLE_RUNTIME_SCAN {motion:?} peaks={peaks:?} ticks={ticks:?}"
+            );
+        }
+        let (weight, motion, ticks, joint) = best;
+        l.motion = motion;
+        for _ in 0..ticks {
+            l.tick().unwrap();
+        }
+        l.update_pose().unwrap();
+        let target = Vec3::from_array(l.rig.joints()[joint as usize]);
+        let pelvis = Vec3::from_array(l.rig.joints()[rabbit_body::Joint::Pelvis as usize]);
+        let outward = (target.x - pelvis.x).signum();
+        let close = Camera {
+            eye: (target + Vec3::new(outward, 0.12, 0.7) * 3.).to_array(),
+            target: target.to_array(),
+            up: [0., 1., 0.],
+            vertical_span_m: 0.48,
+            near_m: 0.01,
+            far_m: 9.,
+        };
+        let time = l.rig.body_metrics().time_s;
+        let info = l.pose_correctives_info();
+        eprintln!("ACTUAL_LOCAL_SAMPLE_GPU strongest {joint:?} {motion:?} tick={ticks} weight={weight} info={info}");
+        if weight > 0. {
+            assert!(info["max_displacement_m"].as_f64().unwrap() > 0.);
+        } else {
+            assert_eq!(info["affected_vertices"], 0);
+        }
+        l.set_pose_correctives_enabled(false).unwrap();
+        let off_frames: Vec<_> = l.parts.iter().map(|p| p.frame.clone()).collect();
+        l.draw(cam, opt).unwrap();
+        let off = l.renderer.capture().unwrap().rgba;
+        l.draw(close, opt).unwrap();
+        let off_close = l.renderer.capture().unwrap();
+        off_close
+            .save_png(root.join("local_sample-joint-off.png"))
+            .unwrap();
+        l.set_pose_correctives_enabled(true).unwrap();
+        assert_eq!(l.rig.body_metrics().time_s, time);
+        assert_eq!(
+            l.parts
+                .iter()
+                .zip(&off_frames)
+                .any(|(a, b)| a.frame.positions != b.positions),
+            weight > 0.
+        );
+        l.draw(close, opt).unwrap();
+        let geo = l.renderer.capture().unwrap();
+        geo.save_png(root.join("local_sample-joint-corrective.png"))
+            .unwrap();
+        let normal = RenderOptions {
+            channel: rabbit_render::MaterialChannel::WorldNormal,
+            ..opt
+        };
+        l.draw(close, normal).unwrap();
+        let normal_off = l.renderer.capture().unwrap();
+        normal_off
+            .save_png(root.join("local_sample-joint-normal-off.png"))
+            .unwrap();
+        assert!(l.parts.iter().all(|p| p
+            .frame
+            .normals
+            .iter()
+            .all(|n| Vec3::from_array(*n).is_finite())));
+        l.set_regional_skin_detail_enabled(true).unwrap();
+        l.draw(close, opt).unwrap();
+        let regional = l.renderer.capture().unwrap();
+        regional
+            .save_png(root.join("local_sample-joint-regional.png"))
+            .unwrap();
+        l.draw(close, normal).unwrap();
+        let normal_on = l.renderer.capture().unwrap();
+        normal_on
+            .save_png(root.join("local_sample-joint-normal-on.png"))
+            .unwrap();
+        let different = |a: &[u8], b: &[u8]| {
+            a.chunks_exact(4)
+                .zip(b.chunks_exact(4))
+                .filter(|(x, y)| x != y)
+                .count()
+        };
+        eprintln!(
+            "ACTUAL_LOCAL_SAMPLE_AB pixels geometry={} regional={} world_normal={} regional_info={}",
+            different(&off_close.rgba, &geo.rgba),
+            different(&geo.rgba, &regional.rgba),
+            different(&normal_off.rgba, &normal_on.rgba),
+            l.regional_skin_detail_enabled()
+        );
+        l.draw(cam, opt).unwrap();
+        let enabled = l.renderer.capture().unwrap().rgba;
+        assert!(
+            enabled != off,
+            "regional or geometric effect must be visible"
+        );
+        l.set_pose_correctives_enabled(false).unwrap();
+        l.set_regional_skin_detail_enabled(false).unwrap();
+        for (a, b) in l.parts.iter().zip(&off_frames) {
+            assert_eq!(a.frame.positions, b.positions);
+            assert_eq!(a.frame.normals, b.normals);
+        }
+        l.draw(cam, opt).unwrap();
+        assert!(
+            l.renderer.capture().unwrap().rgba == off,
+            "OFF restore must match"
+        );
+        l.set_pose_correctives_enabled(true).unwrap();
+        l.set_cloth_enabled(true).unwrap();
+        for _ in 0..8 {
+            l.tick().unwrap();
+        }
+        l.update_pose().unwrap();
+        assert_eq!(l.cloth_info()["metrics_valid"], true);
+        assert_eq!(l.cloth_info()["fine_metrics_valid"], true);
+        assert_eq!(l.cloth_info()["steps"], 8);
+        eprintln!("local actual corrected cloth {}", l.cloth_info());
+        l.reset_source_pose();
+        l.draw(cam, opt).unwrap();
+        assert!(
+            l.renderer.capture().unwrap().rgba == source,
+            "source reset must match"
+        );
+    }
 }
 fn pjson_cutoff(m: &Value, i: usize) -> Value {
     m["parts"][i]["alpha_cutoff"].clone()
@@ -1369,6 +2213,7 @@ enum Pose {
     Stand,
     Walk,
     Jump,
+    Squat,
 }
 impl Pose {
     fn motion(self) -> BodyMotion {
@@ -1376,15 +2221,20 @@ impl Pose {
             Self::Source | Self::Stand => BodyMotion::Stand,
             Self::Walk => BodyMotion::Walk,
             Self::Jump => BodyMotion::Jump,
+            Self::Squat => BodyMotion::BarbellSquat,
         }
     }
 }
 pub fn cli(mode: &str, mut args: impl Iterator<Item = String>) -> RenderResult<()> {
-    if mode == "local_asset-full-mcp" {
+    if matches!(mode, "local_asset-full-mcp" | "local_sample-full-mcp") {
         if args.next().is_some() {
             return Err("local_asset-full-mcp takes no flags".into());
         }
-        return crate::mcp::serve_local_asset(std::io::stdin().lock(), std::io::stdout().lock());
+        return if mode == "local_sample-full-mcp" {
+            crate::mcp::serve_local_sample(std::io::stdin().lock(), std::io::stdout().lock())
+        } else {
+            crate::mcp::serve_local_asset(std::io::stdin().lock(), std::io::stdout().lock())
+        };
     }
     if matches!(
         mode,
@@ -1520,7 +2370,23 @@ pub fn cli(mode: &str, mut args: impl Iterator<Item = String>) -> RenderResult<(
     let mut hair = false;
     let mut hair_dynamics = false;
     let mut sss = true;
+    let mut pose_correctives = false;
+    let mut regional_skin = false;
+    let mut skin_scattering_profile = false;
+    let mut directional_fabric_strength = 0f32;
     while let Some(k) = args.next() {
+        if k == "--pose-correctives" {
+            pose_correctives = true;
+            continue;
+        }
+        if k == "--skin-scattering-profile" {
+            skin_scattering_profile = true;
+            continue;
+        }
+        if k == "--regional-skin-detail" {
+            regional_skin = true;
+            continue;
+        }
         if k == "--hair-dynamics" {
             hair = true;
             hair_dynamics = true;
@@ -1599,6 +2465,7 @@ pub fn cli(mode: &str, mut args: impl Iterator<Item = String>) -> RenderResult<(
                     "stand" => Pose::Stand,
                     "walk" => Pose::Walk,
                     "jump" => Pose::Jump,
+                    "squat" | "barbell-squat" => Pose::Squat,
                     _ => return Err("pose: source|stand|walk|jump".into()),
                 }
             }
@@ -1620,6 +2487,7 @@ pub fn cli(mode: &str, mut args: impl Iterator<Item = String>) -> RenderResult<(
                 }
                 accel.copy_from_slice(&a);
             }
+            "--directional-fabric-strength" => directional_fabric_strength = v.parse()?,
             "--wetness" => opts.wet.load = v.parse()?,
             "--wet-time" => opts.wet.elapsed_s = v.parse()?,
             "--wet-spot" => {
@@ -1675,6 +2543,14 @@ pub fn cli(mode: &str, mut args: impl Iterator<Item = String>) -> RenderResult<(
         l.rig.set_tissue_attachments(Some(attachments))?;
     }
     l.set_body_shape(body_shape)?;
+    if pose_correctives {
+        l.set_pose_correctives_enabled(true)?;
+    }
+    if regional_skin {
+        l.set_regional_skin_detail_enabled(true)?;
+    }
+    l.set_skin_scattering_profile_enabled(skin_scattering_profile)?;
+    l.set_directional_fabric_strength(directional_fabric_strength)?;
     if no_cloth {
         l.set_cloth_enabled(false)?;
     }
@@ -1725,6 +2601,9 @@ pub fn cli(mode: &str, mut args: impl Iterator<Item = String>) -> RenderResult<(
         cam.target[1] += 0.31;
         cam.vertical_span_m = 0.76;
     }
+    if matches!(pose, Pose::Squat) {
+        l.prepare_barbell_squat()?;
+    }
     if matches!(
         mode,
         "local_asset-full-capture" | "local_asset-neutral-capture" | "local_sample-full-capture"
@@ -1748,7 +2627,7 @@ pub fn cli(mode: &str, mut args: impl Iterator<Item = String>) -> RenderResult<(
         println!(
             "{}",
             serde_json::to_string_pretty(
-                &json!({"mode":if local_sample{"local_local_sample_capture"}else if neutral{"local_asset_neutral_surrogate_capture"}else{"local_local_asset_full_capture"},"pose":if matches!(pose,Pose::Source){"source bind pose"}else{"retargeted BodyRig pose"},"width":width,"height":height,"channel":format!("{:?}",opts.channel),"shadows":opts.shadows,"wet_load":opts.wet.load,"wet_seconds":opts.wet.elapsed_s,"covered_pixels":coverage,"output":out,"state":l.info()})
+                &json!({"mode":if local_sample{"local_local_sample_capture"}else if neutral{"local_asset_neutral_surrogate_capture"}else{"local_local_asset_full_capture"},"pose":if matches!(pose,Pose::Source){"source bind pose"}else{"retargeted BodyRig pose"},"width":width,"height":height,"channel":format!("{:?}",opts.channel),"shadows":opts.shadows,"wet_load":opts.wet.load,"wet_seconds":opts.wet.elapsed_s,"covered_pixels":coverage,"output":out,"source_skin_verification":l.verify_source_skin(),"state":l.info()})
             )?
         );
     } else if matches!(
@@ -2085,25 +2964,39 @@ pub fn bench_run(
 }
 pub struct LocalSession {
     p: crate::full::FullParams,
+    local_sample: bool,
     r: BodyRig,
     hair: bool,
     hair_dynamics: bool,
+    regional_skin_detail: bool,
     wet: rabbit_render::WetSurface,
     last: Value,
 }
 impl LocalSession {
     pub fn new() -> RenderResult<Self> {
+        Self::new_kind(false)
+    }
+    pub fn new_local_sample() -> RenderResult<Self> {
+        Self::new_kind(true)
+    }
+    fn new_kind(local_sample: bool) -> RenderResult<Self> {
         let p = crate::full::FullParams {
             detail: Detail::Far,
             ..crate::full::FullParams::default()
         };
-        let r =
-            crate::model_binding::local_asset_model()?.rig(p.detail, BodyEquipment::Baseline)?;
+        let binding = if local_sample {
+            crate::model_binding::local_sample_model()?
+        } else {
+            crate::model_binding::local_asset_model()?
+        };
+        let r = binding.rig(p.detail, BodyEquipment::Baseline)?;
         Ok(Self {
             r,
             p,
+            local_sample,
             hair: false,
             hair_dynamics: false,
+            regional_skin_detail: false,
             wet: Default::default(),
             last: Value::Null,
         })
@@ -2118,9 +3011,10 @@ impl LocalSession {
         p["film_roughness"] = json!(self.wet.film_roughness);
         p["hair"] = json!(self.hair);
         p["hair_dynamics"] = json!(self.hair_dynamics);
+        p["regional_skin_detail"] = json!(self.regional_skin_detail);
         p
     }
-    pub fn schema() -> Value {
+    pub fn schema(&self) -> Value {
         let mut s = crate::full::FullParams::schema();
         for (k, min, max) in [
             ("wetness", 0., 1.),
@@ -2133,7 +3027,11 @@ impl LocalSession {
         }
         s["wet_spot"] = json!({"type":"array","minItems":4,"maxItems":4,"items":{"type":"number"},"description":"optional local water brush x,y,z,r in bind metres; radius zero means global"});
         s["equipment"] = json!({"enum":["baseline"]});
+        if !self.local_sample {
+            s["motion"] = json!({"enum":["stand","walk","jump"]});
+        }
         s["hair"] = json!({"type":"boolean","description":"Optional original procedural groom, rigid head attachment by default"});
+        s["regional_skin_detail"] = json!({"type":"boolean","description":"Optional regional skin microdetail on the validated visible local skin atlas in the actual render benchmark; source pose remains unchanged"});
         s["hair_dynamics"] = json!({"type":"boolean","description":"Enable coarse dynamic guide solver in actual render benchmark; requires hair (source pose stays static)"});
         s
     }
@@ -2170,6 +3068,10 @@ impl LocalSession {
                 if hair_dynamics && !hair {
                     return Err("hair_dynamics requires hair=true".into());
                 }
+                let regional_skin_detail = match fields.remove("regional_skin_detail") {
+                    Some(v) => v.as_bool().ok_or("regional_skin_detail: boolean")?,
+                    None => self.regional_skin_detail,
+                };
                 let mut wet = self.wet;
                 if let Some(v) = fields.remove("wet_spot") {
                     wet.spot = serde_json::from_value(v)?;
@@ -2187,6 +3089,14 @@ impl LocalSession {
                 }
                 wet.uniform()?;
                 let p = self.p.update(&Value::Object(fields))?;
+                if p.motion == BodyMotion::BarbellSquat && !self.local_sample {
+                    return Err(
+                        "squat requires actual verified LocalSample source rig (local_sample-full-mcp)".into(),
+                    );
+                }
+                if p.motion == BodyMotion::BarbellSquat && self.p.motion != p.motion {
+                    self.r.prepare_barbell_squat()?;
+                }
                 if p.equipment != BodyEquipment::Baseline {
                     return Err("local LocalAsset physical baseline only".into());
                 }
@@ -2199,12 +3109,13 @@ impl LocalSession {
                 self.p = p;
                 self.hair = hair;
                 self.hair_dynamics = hair_dynamics;
+                self.regional_skin_detail = regional_skin_detail;
                 Ok(self.params())
             }
             "engine_state" => {
                 only("")?;
                 Ok(
-                    json!({"asset":"local approved clothed LocalAsset", "params":self.params(),"live":crate::full::metrics(&self.r),"last_benchmark":self.last}),
+                    json!({"asset":if self.local_sample{"local approved clothed LocalSample"}else{"local approved clothed LocalAsset"}, "params":self.params(),"live":crate::full::metrics(&self.r),"last_benchmark":self.last}),
                 )
             }
             "engine_step" => {
@@ -2217,10 +3128,21 @@ impl LocalSession {
             "engine_benchmark" => {
                 only("frames")?;
                 let p = self.p.clone();
-                let mut s = LocalLocalAsset::new(p.width, p.height, p.detail)?;
+                let mut s = if self.local_sample {
+                    LocalLocalAsset::new_local_sample(p.width, p.height, p.detail)?
+                } else {
+                    LocalLocalAsset::new(p.width, p.height, p.detail)?
+                };
+                if p.pose_correctives {
+                    s.set_pose_correctives_enabled(true)?;
+                }
+                s.set_regional_skin_detail_enabled(self.regional_skin_detail)?;
                 s.set_procedural_hair(self.hair)?;
                 s.set_hair_dynamics(self.hair_dynamics)?;
                 s.motion = p.motion;
+                if p.motion == BodyMotion::BarbellSquat {
+                    s.prepare_barbell_squat()?;
+                }
                 s.skin_diffusion = p.skin_diffusion;
                 s.rig.set_base_acceleration_m_s2(p.external_accel_m_s2)?;
                 let opts = RenderOptions {

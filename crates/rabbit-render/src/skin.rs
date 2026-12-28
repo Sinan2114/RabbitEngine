@@ -13,27 +13,6 @@ impl SkinPass {
         height: u32,
         uniform: &wgpu::Buffer,
     ) -> Self {
-        let make = |label| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: HDR,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
-        };
-        let diffuse = make("linear diffuse + coverage");
-        let spec = make("specular + surface distance");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("skin diffusion"),
             source: wgpu::ShaderSource::Wgsl(include_str!("diffusion.wgsl").into()),
@@ -58,6 +37,45 @@ impl SkinPass {
             multisample: Default::default(),
             multiview: None,
         });
+        let (diffuse, spec, group) = Self::targets(device, width, height, uniform, &pipeline);
+        Self {
+            diffuse,
+            spec,
+            pipeline,
+            group,
+        }
+    }
+
+    // Only the attachments and their bind group depend on render dimensions.
+    // The existing pipeline (and its implicit bind group layout) stays bound.
+    fn targets(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        uniform: &wgpu::Buffer,
+        pipeline: &wgpu::RenderPipeline,
+    ) -> (wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup) {
+        let make = |label| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: HDR,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let diffuse = make("linear diffuse + coverage");
+        let spec = make("specular + surface distance");
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("HDR diffuse, specular, camera"),
             layout: &pipeline.get_bind_group_layout(0),
@@ -76,12 +94,20 @@ impl SkinPass {
                 },
             ],
         });
-        Self {
-            diffuse,
-            spec,
-            pipeline,
-            group,
-        }
+        (diffuse, spec, group)
+    }
+
+    pub(super) fn resize(
+        &mut self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        uniform: &wgpu::Buffer,
+    ) {
+        let (diffuse, spec, group) = Self::targets(device, width, height, uniform, &self.pipeline);
+        self.diffuse = diffuse;
+        self.spec = spec;
+        self.group = group;
     }
     pub(super) fn compose(
         &self,

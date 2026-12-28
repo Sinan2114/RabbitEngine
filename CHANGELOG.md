@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased — audit and correctness fixes
+## Unreleased — articulated motion, materials and viewport
+
+- Generic articulated joint drive, pose-driven corrective channels and procedural barbell squat IK with independent body tests and a CC0 bar prop.
+- Original regional skin detail and optional skin-scattering/fabric optical profiles; synthetic tests validate engineering behavior, not medical realism.
+- Mounted garment contact, strain and moisture transport, a rig/cloth inspector and experimental source-rig retargeting. The fitted local assets and adapter sidecars are not distributed; the public CC0 scene exposes only supported controls.
+- Time-based zoom, orthographic orbit/level/top modes, aspect-matched framebuffers and stationary world stage infrastructure. Roam/Track and fitted garment interaction require a compatible local actor; independent route and solver tests remain public.
+- Retain the CC0 public default and disabled private import guard. No new private model, texture, license-restricted data, or binary is included.
+
+## Audit and correctness fixes
 
 - Make native screenshot and bounded frame reports reliable: successful exit requires the requested capture to be written; capture errors fail explicitly.
 - Keep unsupported body-shape navigation on the selected model, add transactional multilevel edit history, and make fixed-step clock/drop accounting observable.

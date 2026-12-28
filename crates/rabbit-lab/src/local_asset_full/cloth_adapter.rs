@@ -1,13 +1,17 @@
 //! Mount an independent XPBD cloth proxy on the actual local clothed mesh.
 //! The private packet contains coarse garment topology and numerical body
 //! surface samples, not a second render body. All distances are metres.
-use super::{number, skin_cached, tissue, vec3, Bone, CachedTransform, Part, Vertex};
+use super::{number, skin_cached_corrected, tissue, vec3, Bone, CachedTransform, Part, Vertex};
+use crate::joint_corrective::{CorrectiveBinding, CorrectivePose};
 use glam::{Vec3, Vec3A};
 use rabbit_cloth::{Cloth, ContactPlane, Material, Metrics, ShellOptions};
 use rabbit_render::RenderResult;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Instant;
+mod source;
+use super::source_rig::SourceRig;
+use source::SourceSampling;
 
 #[derive(Clone, Copy)]
 struct Blend {
@@ -49,6 +53,9 @@ impl From<Metrics> for ConstraintCounts {
 }
 pub(super) struct ClothAdapter {
     solver: Cloth,
+    source_sampling: Option<SourceSampling>,
+    source_sampling_error: Option<String>,
+    source_sampling_active: bool,
     binding: Vec<Vertex>,
     contact_binding: Vec<Vertex>,
     fine_binding: Vec<Vertex>,
@@ -115,6 +122,7 @@ fn bindings(
     keys: [&str; 4],
     bones: &[Bone; 16],
     max: usize,
+    binding: Option<&CorrectiveBinding>,
 ) -> RenderResult<Vec<Vertex>> {
     let p = v[keys[0]]
         .as_array()
@@ -130,7 +138,9 @@ fn bindings(
             let normal = vec3(&n[i])?.try_normalize().ok_or("cloth sample normal")?;
             let ids = blend_ids(&ids[i], 16)?;
             let w = blend_weights(&weights[i])?;
-            Ok(Vertex::new(p, normal, ids, w, tissue(p, bones, ids, w)))
+            let mut v = Vertex::new(p, normal, ids, w, tissue(p, bones, ids, w));
+            v.corrective = binding.and_then(|b| b.influence(p, ids, w));
+            Ok(v)
         })
         .collect()
 }
@@ -263,7 +273,13 @@ fn apply_fine_part(
     stats
 }
 impl ClothAdapter {
-    pub fn from_packet(base: &Path, parts: &[Part], bones: &[Bone; 16]) -> RenderResult<Self> {
+    pub fn from_packet(
+        base: &Path,
+        parts: &[Part],
+        bones: &[Bone; 16],
+        corrective_binding: Option<&CorrectiveBinding>,
+        source_rig: Option<&SourceRig>,
+    ) -> RenderResult<Self> {
         let version =
             std::env::var("RABBIT_DISABLED_CLOTH_PACKET").unwrap_or_else(|_| "v3-15".to_owned());
         let file = match version.as_str() {
@@ -294,6 +310,7 @@ impl ClothAdapter {
             ["positions", "normals", "ids", "weights"],
             bones,
             20_000,
+            corrective_binding,
         )?;
         let n = binding.len();
         let contact_binding = bindings(
@@ -306,6 +323,7 @@ impl ClothAdapter {
             ],
             bones,
             n,
+            corrective_binding,
         )?;
         let fine_binding = bindings(
             &v,
@@ -317,10 +335,34 @@ impl ClothAdapter {
             ],
             bones,
             70_000,
+            corrective_binding,
         )?;
         if contact_binding.len() != n {
             return Err("cloth surface sample count mismatch".into());
         }
+        let (source_sampling, source_sampling_error) = if let Some(r) = source_rig {
+            match SourceSampling::load(
+                base,
+                &version,
+                &data,
+                &v,
+                parts,
+                bones,
+                &binding,
+                &contact_binding,
+                &fine_binding,
+                corrective_binding,
+                r,
+            ) {
+                Ok(x) => (Some(x), None),
+                Err(e) => (None, Some(e.to_string())),
+            }
+        } else {
+            (
+                None,
+                Some("validated 52-joint source rig unavailable".to_owned()),
+            )
+        };
         let flags = |key: &str| -> RenderResult<Vec<bool>> {
             array(&v[key], n)?
                 .iter()
@@ -441,6 +483,9 @@ impl ClothAdapter {
         }
         Ok(Self {
             solver,
+            source_sampling,
+            source_sampling_error,
+            source_sampling_active: false,
             binding,
             contact_binding,
             fine_binding,
@@ -497,6 +542,7 @@ impl ClothAdapter {
         self.clear_episode();
         self.initialized = false;
         self.last_step = None;
+        self.source_sampling_active = false;
         self.step_ms = 0.;
         self.clear_fine_metrics();
         // Keep only authoritative static topology counts, not a phase result.
@@ -507,15 +553,32 @@ impl ClothAdapter {
         cached: &[CachedTransform; 16],
         soft: &[Vec3A; 11],
         time: f64,
+        corrective: Option<&CorrectivePose>,
+        source_palette: Option<&[CachedTransform; 52]>,
     ) -> RenderResult<()> {
         let reset = !self.initialized || time < self.last_time || time - self.last_time > 0.05;
+        let source = self.source_sampling.as_mut().zip(source_palette);
+        let source_active = source.is_some();
+        let source = source.map(|(s, p)| {
+            s.prepare_coarse(p, soft, corrective);
+            (&*s, p)
+        });
         for i in 0..self.binding.len() {
-            let (p, _, _) = skin_cached(&self.binding[i], cached, soft);
-            self.targets[i] = Vec3::from_array(p);
+            self.targets[i] = if let Some((s, p)) = source {
+                s.target(i, &self.binding[i], p, soft, corrective)
+            } else {
+                let (p, _, _, _) =
+                    skin_cached_corrected(&self.binding[i], cached, soft, corrective);
+                Vec3::from_array(p)
+            };
             if self.enabled_contact[i] {
-                let (p, n, _) = skin_cached(&self.contact_binding[i], cached, soft);
-                let point = Vec3::from_array(p);
-                let normal = Vec3::from_array(n);
+                let (point, normal) = if let Some((s, _)) = source {
+                    s.coarse(i)
+                } else {
+                    let (p, n, _, _) =
+                        skin_cached_corrected(&self.contact_binding[i], cached, soft, corrective);
+                    (Vec3::from_array(p), Vec3::from_array(n))
+                };
                 let velocity = if reset {
                     Vec3::ZERO
                 } else {
@@ -537,6 +600,7 @@ impl ClothAdapter {
         }
         self.initialized = true;
         self.last_time = time;
+        self.source_sampling_active = source_active;
         Ok(())
     }
     pub fn tick(
@@ -544,9 +608,11 @@ impl ClothAdapter {
         cached: &[CachedTransform; 16],
         soft: &[Vec3A; 11],
         time: f64,
+        corrective: Option<&CorrectivePose>,
+        source_palette: Option<&[CachedTransform; 52]>,
     ) -> RenderResult<()> {
         let t = Instant::now();
-        if let Err(e) = self.targets(cached, soft, time) {
+        if let Err(e) = self.targets(cached, soft, time, corrective, source_palette) {
             self.invalidate();
             return Err(e);
         }
@@ -582,21 +648,34 @@ impl ClothAdapter {
         cached: &[CachedTransform; 16],
         soft: &[Vec3A; 11],
         time: f64,
+        corrective: Option<&CorrectivePose>,
+        source_palette: Option<&[CachedTransform; 52]>,
     ) -> RenderResult<()> {
         let t = Instant::now();
         self.clear_fine_metrics();
         if !self.initialized || (self.last_time - time).abs() > 1e-5 {
             self.initialized = false;
-            self.targets(cached, soft, time)?;
+            self.targets(cached, soft, time, corrective, source_palette)?;
         }
         let pos = self.solver.positions();
         for ((out, &p), &target) in self.offsets.iter_mut().zip(pos).zip(&self.targets) {
             *out = Vec3A::from(p - target);
         }
-        for (c, v) in self.fine_planes.iter_mut().zip(&self.fine_binding) {
-            let (p, n, _) = skin_cached(v, cached, soft);
-            c.point = Vec3::from_array(p);
-            c.normal = Vec3::from_array(n);
+        for (i, (c, v)) in self
+            .fine_planes
+            .iter_mut()
+            .zip(&self.fine_binding)
+            .enumerate()
+        {
+            let (point, normal) =
+                if let Some((s, p)) = self.source_sampling.as_ref().zip(source_palette) {
+                    s.fine(i, p, soft, corrective)
+                } else {
+                    let (p, n, _, _) = skin_cached_corrected(v, cached, soft, corrective);
+                    (Vec3::from_array(p), Vec3::from_array(n))
+                };
+            c.point = point;
+            c.normal = normal;
         }
         self.fine_before_m = 0.;
         self.fine_after_m = 0.;
@@ -667,6 +746,7 @@ impl ClothAdapter {
             "fine_penetration_before_m":self.fine_before_m,"fine_penetration_after_m":self.fine_after_m,"visible_cloth_displacement_max_m":self.fine_max_offset_m,
             "collision_model":if self.version=="v2"{"local moving tangent planes sampled from original body skin; limited sliding, no triangle CCD"}else{"closest source triangle barycentric moving tangent contacts; limited sliding, no triangle CCD"},
             "material":{"density_kg_m2":self.solver.material().density_kg_m2,"thickness_m":self.solver.material().thickness_m,"stretch_compliance":self.solver.material().stretch_compliance,"bend_compliance":self.solver.material().bend_compliance,"friction":self.solver.material().friction,"iterations":self.solver.material().iterations}});
+        info["source_rig_sampling"] = json!({"available":self.source_sampling.is_some(),"active":self.source_sampling_active,"details":self.source_sampling.as_ref().map(SourceSampling::info),"fallback_reason":self.source_sampling_error});
         // Preserve existing numeric fields for JSON clients; pending zeros
         // are not measurements. These additive flags distinguish both time
         // samples and core-derived topology counts from packet metadata.
@@ -729,6 +809,9 @@ mod tests {
         .unwrap();
         ClothAdapter {
             solver,
+            source_sampling: None,
+            source_sampling_error: None,
+            source_sampling_active: false,
             binding,
             contact_binding,
             fine_binding: vec![],
@@ -810,7 +893,9 @@ mod tests {
         }; 16];
         let soft = [Vec3A::ZERO; 11];
         for i in 1..=120 {
-            cloth.tick(&cached, &soft, f64::from(i) / 120.).unwrap();
+            cloth
+                .tick(&cached, &soft, f64::from(i) / 120., None, None)
+                .unwrap();
         }
         let live = cloth.info();
         assert_eq!(live["metrics_valid"], true);
@@ -844,18 +929,20 @@ mod tests {
         }
         assert_eq!(stale["episode_id"], live["episode_id"]);
         // Initializing targets while paused is not a physics step.
-        cloth.targets(&cached, &soft, 1.1).unwrap();
+        cloth.targets(&cached, &soft, 1.1, None, None).unwrap();
         let pending = cloth.info();
         assert_eq!(pending["initialized"], true);
         assert_eq!(pending["episode_id"], 2);
         assert_pending(&pending);
-        cloth.tick(&cached, &soft, 1.1 + 1. / 120.).unwrap();
+        cloth
+            .tick(&cached, &soft, 1.1 + 1. / 120., None, None)
+            .unwrap();
         let fresh = cloth.info();
         assert_eq!(fresh["metrics_valid"], true);
         assert_eq!(fresh["steps"], 1);
         assert_eq!(fresh["episode_id"], 2);
         // Time discontinuity also invalidates observations before a new tick.
-        cloth.targets(&cached, &soft, 2.).unwrap();
+        cloth.targets(&cached, &soft, 2., None, None).unwrap();
         let discontinuity = cloth.info();
         assert_pending(&discontinuity);
         assert_eq!(discontinuity["episode_id"], 3);

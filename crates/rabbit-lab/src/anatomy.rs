@@ -60,6 +60,40 @@ impl AnatomyLab {
         self.max_transfer_m = self.visual.max_transfer_m;
         Ok(())
     }
+    pub fn pose_correctives_available(&self) -> bool {
+        self.visual.pose_correctives_available()
+    }
+    pub fn pose_correctives_enabled(&self) -> bool {
+        self.visual.pose_correctives_enabled()
+    }
+    pub fn pose_correctives_info(&self) -> Value {
+        self.visual.pose_correctives_info()
+    }
+    pub fn set_pose_correctives_enabled(&mut self, enabled: bool) -> RenderResult<()> {
+        if self.pose_correctives_enabled() == enabled {
+            return Ok(());
+        }
+        let previous = self.visual.pose_correctives_enabled();
+        self.visual.set_pose_correctives_enabled(enabled)?;
+        if let Err(e) = self.update_pose() {
+            self.visual.set_pose_correctives_enabled(previous)?;
+            let _ = self.update_pose();
+            return Err(e);
+        }
+        Ok(())
+    }
+    pub fn regional_skin_detail_available(&self) -> bool {
+        false
+    }
+    pub fn regional_skin_detail_enabled(&self) -> bool {
+        false
+    }
+    pub fn set_regional_skin_detail_enabled(&mut self, enabled: bool) -> RenderResult<()> {
+        if enabled {
+            return Err("regional skin detail unavailable on matte technical anatomy".into());
+        }
+        Ok(())
+    }
     pub fn draw(&self, cam: Camera, mut opt: RenderOptions) -> RenderResult<()> {
         // This is a technical matte envelope even when the editor asks for Lit.
         // PBR source textures / skin detail and SSS intentionally not used.
@@ -94,7 +128,7 @@ impl AnatomyLab {
             "vertices":self.visual.topology.vertex_count,
             "render_tissue_transfer_max_m":self.max_transfer_m,
             "grid_spacing_m":0.05,"transfer_scale_m":[0.,0.010,0.020],
-            "region_transfer":self.visual.region_metrics(&self.rig),
+            "region_transfer":self.visual.region_metrics(&self.rig),"pose_correctives":self.pose_correctives_info(),
             "cpu_body":full::metrics(&self.rig),
             "adapter":self.renderer.adapter().name,
             "backend":format!("{:?}",self.renderer.adapter().backend),
@@ -135,6 +169,9 @@ pub fn benchmark(p: full::FullParams, frames: u32) -> RenderResult<Value> {
         return Err("frames: integer 1..600".into());
     }
     let mut l = AnatomyLab::new(p.width, p.height, p.detail)?;
+    if p.pose_correctives {
+        l.set_pose_correctives_enabled(true)?;
+    }
     l.motion = p.motion;
     l.rig.set_base_acceleration_m_s2(p.external_accel_m_s2)?;
     let opt = RenderOptions {
@@ -208,6 +245,10 @@ pub fn compare(p: full::FullParams, seconds: f64, yaw: f32, out: &Path) -> Rende
     }
     let mut a = AnatomyLab::new(p.width, p.height, p.detail)?;
     let mut b = AnatomyLab::new(p.width, p.height, p.detail)?;
+    if p.pose_correctives {
+        a.set_pose_correctives_enabled(true)?;
+        b.set_pose_correctives_enabled(true)?;
+    }
     b.rig.set_base_acceleration_m_s2(p.external_accel_m_s2)?;
     for _ in 0..(seconds * 120.).round() as usize {
         a.tick()?;
@@ -292,6 +333,10 @@ pub fn cli(mode: &str, mut args: impl Iterator<Item = String>) -> RenderResult<(
         p.motion = BodyMotion::Walk
     }
     while let Some(k) = args.next() {
+        if k == "--pose-correctives" {
+            map.insert("pose_correctives".into(), json!(true));
+            continue;
+        }
         let val = args.next().ok_or("missing flag value")?;
         match k.as_str() {
             "--width" | "--height" => {
@@ -327,6 +372,9 @@ pub fn cli(mode: &str, mut args: impl Iterator<Item = String>) -> RenderResult<(
         }
     }
     p = p.update(&Value::Object(map))?;
+    if p.motion == BodyMotion::BarbellSquat {
+        return Err("squat prop unsupported in technical anatomy scene; use full-capture or local_sample-full-capture".into());
+    }
     if !seconds.is_finite()
         || !(0.0..=5.).contains(&seconds)
         || !yaw.is_finite()
@@ -348,6 +396,9 @@ pub fn cli(mode: &str, mut args: impl Iterator<Item = String>) -> RenderResult<(
         }
         _ => {
             let mut l = AnatomyLab::new(p.width, p.height, p.detail)?;
+            if p.pose_correctives {
+                l.set_pose_correctives_enabled(true)?;
+            }
             l.motion = p.motion;
             l.rig.set_base_acceleration_m_s2(p.external_accel_m_s2)?;
             for _ in 0..(seconds * 120.).round() as usize {
@@ -390,6 +441,7 @@ impl AnatomySession {
     pub fn schema() -> Value {
         let mut s = full::FullParams::schema();
         s.as_object_mut().unwrap().remove("equipment");
+        s["motion"] = json!({"enum":["stand","walk","jump"]});
         s.as_object_mut().unwrap().remove("skin_diffusion");
         s.as_object_mut().unwrap().remove("shadows");
         s
@@ -428,6 +480,9 @@ impl AnatomySession {
                     return Err("anatomical diagnostic is always baseline matte".into());
                 }
                 let p = self.p.update(a)?;
+                if p.motion == BodyMotion::BarbellSquat {
+                    return Err("squat unsupported in technical anatomy scene".into());
+                }
                 if p.detail != self.p.detail {
                     self.rig
                         .set_surface_lod(if p.detail == Detail::Close { 0 } else { 1 })?;

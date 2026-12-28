@@ -90,7 +90,7 @@ Start with the [open issues](https://github.com/fasster1912/RabbitEngine/issues)
 
 ## Technical notes
 
-[Rendering](docs/rendering.md) · [Cloth](docs/cloth.md) · [Anatomical diagnostics](docs/anatomical-diagnostics.md) · [Elastic-band experiments](docs/elastic-band.md) · [Surface water](docs/surface-water.md) · [Roadmap](ROADMAP.md) · [Change log](CHANGELOG.md)
+[Latest engine update](docs/engine-update.md) · [Rendering](docs/rendering.md) · [Cloth](docs/cloth.md) · [Anatomical diagnostics](docs/anatomical-diagnostics.md) · [Elastic-band experiments](docs/elastic-band.md) · [Surface water](docs/surface-water.md) · [Roadmap](ROADMAP.md) · [Change log](CHANGELOG.md)
 
 ## License
 

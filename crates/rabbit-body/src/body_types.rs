@@ -5,6 +5,7 @@ pub enum BodyMotion {
     Stand,
     Walk,
     Jump,
+    BarbellSquat,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BodyEquipment {
@@ -179,6 +180,8 @@ pub struct BodyMetrics {
     /// Current effective gait cycle frequency (in-place treadmill, not m/s).
     pub walk_frequency_hz: f64,
     pub walk_phase: f64,
+    /// Present only in the prescribed two-bone-IK barbell squat scene.
+    pub barbell_squat: Option<crate::BarbellSquatMetrics>,
     pub root_acceleration_m_s2: [f64; 3],
     pub external_acceleration_m_s2: [f64; 3],
     pub tissues: [TissueMetrics; 11],

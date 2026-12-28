@@ -106,7 +106,7 @@ impl Editor {
             40 if self.tool_macro => {
                 let info = self.contact_info().expect("tool attached");
                 let p = info["world_position"].as_array().expect("contact point");
-                self.camera.focus(
+                self.camera.focus_actor(
                     std::array::from_fn(|i| p[i].as_f64().unwrap_or(0.) as f32),
                     "Contact point",
                 );
@@ -135,7 +135,15 @@ impl Editor {
         }
     }
     pub(crate) fn contact_info(&self) -> Option<Value> {
-        self.scene.model_contact.as_ref().map(|c| c.info())
+        self.scene.model_contact.as_ref().map(|c| {
+            let mut j = c.info();
+            if let Some(p) = j["world_position"].as_array().filter(|a| a.len() == 3) {
+                let local: [f32; 3] = std::array::from_fn(|i| p[i].as_f64().unwrap_or(0.) as f32);
+                j["actor_local_position"] = serde_json::json!(local);
+                j["world_position"] = serde_json::json!(self.scene.world_point(local));
+            }
+            j
+        })
     }
     pub(crate) fn tool_inspector(&mut self, ui: &mut egui::Ui) {
         ui.weak("Local instruments in the character scene");

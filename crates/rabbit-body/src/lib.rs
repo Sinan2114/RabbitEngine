@@ -2,8 +2,11 @@
 //! not solver objects. See README for the distinction between input pose, solved
 //! isometric muscle state and the mapped (not anatomically calibrated) skin.
 mod anatomy_profile;
+mod articulated_drive;
+pub use articulated_drive::*;
 mod attachments;
 pub use attachments::*;
+mod barbell_squat;
 mod body_types;
 mod c2_gait;
 mod calibrated_gait;
@@ -14,6 +17,7 @@ mod gait_holdout;
 mod gait_validation;
 mod math;
 mod muscle;
+mod skin_correctives;
 mod surface;
 mod tissue;
 mod tissue_solver;
@@ -21,6 +25,10 @@ pub use anatomy_profile::{
     AnatomyError, AnatomyProfile, SegmentDescriptor, ZoneDescriptor, ANATOMY_COORDINATES,
     ANATOMY_SCHEMA_VERSION, ANATOMY_UNITS, IDENTITY_BASIS, NUM_SEGMENTS, NUM_TISSUE_ZONES,
     SEGMENT_PAIRS,
+};
+pub use barbell_squat::{
+    sample_barbell_squat, solve_two_bone_ik, BarbellSquatMetrics, BarbellSquatSample, SquatIkError,
+    TwoBoneIkSolution, BARBELL_MASS_KG, BARBELL_RADIUS_M, BARBELL_SQUAT_PERIOD_S,
 };
 pub use c2_gait::*;
 pub use contact_load::{
@@ -37,6 +45,10 @@ pub use gait_validation::*;
 pub use muscle::MuscleState;
 use muscle::{EXTENSOR, FLEXOR};
 use rabbit_contracts::{SurfaceFrame, SurfaceSource, SurfaceTopology};
+pub use skin_correctives::{
+    joint_bend_correctives, measure_edge_strain, EdgeStrain, JointBendCorrective,
+    SkinCorrectiveError, BEND_CORRECTIVE_JOINTS,
+};
 use std::{f64::consts::FRAC_PI_2, fmt};
 pub use tissue_solver::{
     ConstraintProjectionMetrics, LocalTissueState, Orientation, PoseDriver, ProjectionMetrics,
@@ -82,6 +94,7 @@ pub enum BodyError {
     ZoneLoad,
     GaitFrequency,
     GaitReference,
+    SquatIk,
 }
 impl fmt::Display for BodyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -89,6 +102,7 @@ impl fmt::Display for BodyError {
             Self::TimeStep => "dt must be finite and in (0, 0.25] seconds",
             Self::GaitFrequency => "walk frequency must be finite and in [0.5, 1.8] cycles/s",
             Self::GaitReference => "embedded gait calibration aggregate has invalid schema",
+            Self::SquatIk => "barbell squat trajectory or two-bone IK is unreachable for this rig",
             Self::ElbowAngle => "elbow flexion must be finite and in [0,135] degrees",
             Self::SkinPressure => "skin pressure must be finite and in [0,12000] Pa",
             Self::AnatomyProfile => {
